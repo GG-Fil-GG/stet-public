@@ -28,6 +28,7 @@ from src.agent.loop import AgentStep, PendingConfirmation
 from src.agent.messages import Message
 from src.checkpoints import CheckpointStore
 from src.document_model import DocumentModel, parse_docx
+from src.document_model.structure import prune_base_copies
 from .chat_log import ChatTurn
 from .config import WorkspaceConfig, load_config
 from .folder import CHECKPOINTS_DIRNAME, RESERVED_DIR, ensure_stet_dir, resolve_path
@@ -62,10 +63,20 @@ class WorkspaceSession:
     conversation: list[Message] = field(default_factory=list)  # no system message
     chat_turns: list[ChatTurn] = field(default_factory=list)
     pending_confirmation: PendingConfirmation | None = None  # transient
+    # provider/model/api_key/ollama_url of the last /agent/run, reused by /agent/confirm.
+    # In memory only: holds the API key, so never add it to to_state_dict (H7).
+    run_llm_settings: dict | None = field(default=None, repr=False)
+    # saved_at of the working snapshot the active document was restored from, else None (H8)
+    restored_snapshot_saved_at: str | None = None
     run_in_progress: bool = False
     run_cancel_event: threading.Event | None = None
     run_live_steps: list[AgentStep] = field(default_factory=list)  # current turn, mid-run (M9c-prep)
     current_turn_user_message: str | None = None
+    # Held by the agent loop around each tool call and by document reads, so a
+    # mid-run read never sees a half-applied edit (H2).
+    document_lock: threading.Lock = field(
+        default_factory=threading.Lock, repr=False, compare=False
+    )
     created_at: str = field(default_factory=_now)
     updated_at: str = field(default_factory=_now)
 
@@ -104,15 +115,18 @@ class WorkspaceSession:
             raise ToolError("not_found", f"Document not found: {rel_path}")
         rel = self._to_rel(target)
 
-        restored = self._load_working_model(rel, target)
+        restored, saved_at = self._load_working_model(rel, target)
         self.document = restored if restored is not None else parse_docx(target)
+        self.restored_snapshot_saved_at = saved_at
         self.document_path = rel
+        self._prune_base_copies()
         self.touch()
         self.persist()
 
     def set_active_document(self, model: DocumentModel, abs_path: Path) -> None:
         """Switch the active document to ``model`` saved at ``abs_path`` (Save As)."""
         self.document = model
+        self.restored_snapshot_saved_at = None
         self.document_path = self._to_rel(abs_path)
         self.touch()
         self.persist()
@@ -120,9 +134,39 @@ class WorkspaceSession:
     def close_document(self) -> None:
         """Clear the active document (the workspace stays open)."""
         self.document = None
+        self.restored_snapshot_saved_at = None
         self.document_path = None
         self.touch()
         self.persist()
+
+    def revert_document(self) -> None:
+        """Discard unsaved edits: delete the working snapshot and re-parse the
+        pristine file from disk (M9c — the UI's "revert to saved" action).
+
+        Unlike :meth:`open_document`, this never restores a snapshot — it clears
+        it first, so the resulting document matches the file exactly.
+        """
+        if self.document_path is None:
+            raise ToolError("not_found", "No document open to revert")
+        target = resolve_path(self.workspace_root, self.document_path)
+        if not target.is_file():
+            raise ToolError("not_found", f"Document not found: {self.document_path}")
+        self.clear_working_model(self.document_path)
+        self.document = parse_docx(target)
+        self.restored_snapshot_saved_at = None
+        self.touch()
+        self.persist()
+
+    def _prune_base_copies(self) -> None:
+        """Delete paragraph-tool base copies (M5) no checkpoint or snapshot refers to."""
+        keep = [self.document.source_path] if self.document and self.document.source_path else []
+        try:
+            removed = prune_base_copies(self.stet_dir, keep=keep)
+        except OSError as exc:
+            logger.warning("Could not prune base copies (%s)", exc)
+            return
+        if removed:
+            logger.info("Removed %d unused base copies", removed)
 
     # ------------------------------------------------------------------ #
     # Working-model persistence (M9d) — unsaved edits survive a re-parse
@@ -181,27 +225,27 @@ class WorkspaceSession:
             self.clear_working_model()
 
     def _load_working_model(self, rel_path: str, target: Path):
-        """Return the snapshotted model for ``rel_path`` if valid, else ``None``.
+        """Return ``(model, saved_at)`` from the snapshot for ``rel_path`` if valid, else ``(None, None)``.
 
         Valid means: snapshot exists, parses, and its recorded source mtime still
         matches the file on disk (the underlying file has not changed under us).
         """
         path = self._working_path(rel_path)
         if not path.is_file():
-            return None
+            return None, None
         try:
             raw = json.loads(path.read_text(encoding="utf-8"))
             if raw.get("schema_version") != WORKING_SCHEMA_VERSION:
-                return None
+                return None, None
             if raw.get("source_mtime") != self._source_mtime(target):
                 logger.info("Working snapshot for %s is stale (source changed); using disk", rel_path)
-                return None
+                return None, None
             model = DocumentModel.from_dict(raw["model"])
         except (OSError, ValueError, KeyError, TypeError) as exc:
             logger.warning("Could not load working snapshot %s (%s); using disk", path, exc)
-            return None
+            return None, None
         logger.info("Restored unsaved edits for %s from working snapshot", rel_path)
-        return model
+        return model, raw.get("saved_at")
 
     # ------------------------------------------------------------------ #
     # Persistence

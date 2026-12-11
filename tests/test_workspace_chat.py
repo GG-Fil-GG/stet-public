@@ -209,7 +209,7 @@ class TestAgentProgress:
         ws_id = _open_ws(client, workspace_dir)
         res = client.get(f"/api/workspace/{ws_id}/agent/progress")
         assert res.status_code == 200
-        assert res.json() == {"running": False, "step_count": 0, "steps": []}
+        assert res.json() == {"running": False, "step_count": 0, "doc_revision": 0, "steps": []}
 
     def test_progress_unknown_workspace_404(self, client):
         assert client.get("/api/workspace/nope/agent/progress").status_code == 404
@@ -252,6 +252,74 @@ class TestAgentProgress:
 
         after = client.get(f"/api/workspace/{ws_id}/agent/progress").json()
         assert after["running"] is False
+
+    def test_doc_revision_counts_successful_mutating_steps(self, client, workspace_dir, monkeypatch):
+        """H2: only successful mutating tools bump doc_revision (drives live refresh)."""
+        ws_id = _open_ws(client, workspace_dir)
+        para_id = _first_para_id(client, ws_id)
+        state = {"n": 0}
+
+        def scripted(self, messages, tools):
+            state["n"] += 1
+            if state["n"] == 1:
+                return _resp(
+                    "",
+                    _call("read_document", path="doc.docx"),
+                    _call("edit_paragraph", para_id=para_id, new_text="Live.", track_changes=True),
+                    _call("edit_paragraph", para_id="missing-id", new_text="nope"),
+                )
+            time.sleep(0.5)
+            return _resp("Done.")
+
+        monkeypatch.setattr(AgentLLMClient, "complete", scripted)
+        t = threading.Thread(
+            target=lambda: client.post(
+                f"/api/workspace/{ws_id}/agent/run",
+                json={"message": "edit", "provider": "ollama"},
+            )
+        )
+        t.start()
+        seen = None
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            data = client.get(f"/api/workspace/{ws_id}/agent/progress").json()
+            if data["running"] and data["step_count"] >= 3:
+                seen = data
+                break
+            time.sleep(0.05)
+        t.join(timeout=10)
+
+        assert seen is not None, "never observed the three steps mid-run"
+        assert [s["ok"] for s in seen["steps"]] == [True, True, False]
+        assert seen["doc_revision"] == 1
+
+
+class TestDocumentLock:
+    def test_get_document_holds_document_lock(self, client, workspace_dir, monkeypatch):
+        """H2: document reads run under the session lock the agent holds per tool call."""
+        from src.routes import workspace as ws_routes
+
+        ws_id = _open_ws(client, workspace_dir)
+        session = ws_state._workspaces[ws_id]
+        held = []
+        real_blocks = ws_routes._blocks
+
+        def spy_blocks(s):
+            held.append(session.document_lock.locked())
+            return real_blocks(s)
+
+        monkeypatch.setattr(ws_routes, "_blocks", spy_blocks)
+        assert client.get(f"/api/workspace/{ws_id}/document").status_code == 200
+        assert held == [True]
+        assert not session.document_lock.locked()
+
+    def test_agent_loop_receives_session_lock(self, client, workspace_dir):
+        from src.routes import workspace as ws_routes
+
+        ws_id = _open_ws(client, workspace_dir)
+        session = ws_state._workspaces[ws_id]
+        loop = ws_routes._build_loop(session, provider="ollama")
+        assert loop.tool_lock is session.document_lock
 
 
 class TestStopAndAsk:

@@ -16,8 +16,8 @@ def generate_valid_para_id(existing_ids: Set[str], max_attempts: int = 100) -> s
     CRITICAL: First character MUST be 0-7. Word interprets paraId as a signed
     32-bit integer and rejects values >= 0x80000000 (first char 8-F).
     
-    This constraint applies ONLY to paraId. Other hex IDs (textId, durableId,
-    rsidR) can use the full 0-F range.
+    textId and durableId have their own limits (generate_text_id,
+    generate_durable_id); only rsid values can use the full 0-F range.
     
     Args:
         existing_ids: Set of all paraIds already in the document
@@ -47,8 +47,10 @@ def generate_hex_id(existing_ids: Set[str], max_attempts: int = 100) -> str:
     """
     Generate a unique random hex ID with no first-char constraint.
     
-    Use for: textId, durableId, rsidR
-    Do NOT use for: paraId (use generate_valid_para_id instead)
+    Use for: rsidR
+    Do NOT use for: paraId, textId or durableId (they must stay below
+    0x80000000 / 0x7FFFFFFF; use generate_valid_para_id, generate_text_id,
+    generate_durable_id)
     
     Args:
         existing_ids: Set of existing IDs of this type in the document
@@ -65,6 +67,40 @@ def generate_hex_id(existing_ids: Set[str], max_attempts: int = 100) -> str:
         if new_id not in existing_ids:
             return new_id
     raise RuntimeError(f"Failed to generate unique hex ID after {max_attempts} attempts")
+
+
+# [MS-DOCX] 2.6.2.4 and CT_CommentId: textId is > 0 and < 0x80000000; a comment's
+# durableId is > 0 and < 0x7FFFFFFF. Word collapses a comment whose durableId is
+# out of range to a point (H18).
+TEXT_ID_LIMIT = 0x80000000
+DURABLE_ID_LIMIT = 0x7FFFFFFF
+
+
+def _generate_id_below(limit: int, existing_ids: Set[str], max_attempts: int, kind: str) -> str:
+    existing = {e.upper() for e in existing_ids}
+    for _ in range(max_attempts):
+        new_id = f"{random.randint(1, limit - 1):08X}"
+        if new_id not in existing:
+            return new_id
+    raise RuntimeError(f"Failed to generate unique {kind} after {max_attempts} attempts")
+
+
+def generate_text_id(existing_ids: Set[str], max_attempts: int = 100) -> str:
+    """A unique ``w14:textId``: 8 uppercase hex digits, from 00000001 to 7FFFFFFF (H18)."""
+    return _generate_id_below(TEXT_ID_LIMIT, existing_ids, max_attempts, "textId")
+
+
+def generate_durable_id(existing_ids: Set[str], max_attempts: int = 100) -> str:
+    """A unique comment ``durableId``: 8 uppercase hex digits, from 00000001 to 7FFFFFFE (H18)."""
+    return _generate_id_below(DURABLE_ID_LIMIT, existing_ids, max_attempts, "durableId")
+
+
+def is_valid_durable_id(durable_id: str) -> bool:
+    """Whether a comment ``durableId`` is in Word's range (> 0 and < 0x7FFFFFFF) (H18)."""
+    try:
+        return 0 < int(durable_id.strip("{}"), 16) < DURABLE_ID_LIMIT
+    except ValueError:
+        return False
 
 
 def generate_comment_id(existing_ids: Set[int], max_attempts: int = 1000) -> str:
@@ -110,6 +146,21 @@ def is_valid_para_id(para_id: str) -> bool:
         return para_id[0] in '01234567'
     except ValueError:
         return False
+
+
+def find_run_start(xml: str, before: int) -> int:
+    """Return the index of the last ``<w:r>``/``<w:r …>`` start tag before ``before``.
+
+    A bare ``rfind('<w:r')`` also matches ``<w:rPr>``, ``<w:rFonts>``, ``<w:rStyle>``
+    etc., which splits a formatted run in half. Returns -1 if there is none.
+    """
+    pos = before
+    while True:
+        pos = xml.rfind('<w:r', 0, pos)
+        if pos == -1:
+            return -1
+        if xml[pos + 4:pos + 5] in (' ', '>'):
+            return pos
 
 
 def is_valid_hex_id(hex_id: str) -> bool:

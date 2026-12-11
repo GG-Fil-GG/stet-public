@@ -4,10 +4,64 @@ PDF Parser for extracting text and tables from PDF documents.
 Uses pdfplumber for reliable text and table extraction.
 """
 
+import logging
+
 import pdfplumber
+from pdfminer.pdftypes import resolve1
+from pdfminer.psparser import PSLiteral
+from pdfminer.utils import decode_text
 from typing import List, Dict, Optional, Tuple, Any
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
+
+logger = logging.getLogger(__name__)
+
+
+def _form_value_text(value: Any) -> str:
+    """Text of a form value; non-text values (signature dictionaries, streams) give ""."""
+    value = resolve1(value)
+    if isinstance(value, PSLiteral):
+        name = value.name
+        value = name if isinstance(name, bytes) else str(name).encode("latin-1", "replace")
+    if isinstance(value, bytes):
+        return decode_text(value)
+    if isinstance(value, (list, tuple)):
+        return ", ".join(t for t in (_form_value_text(v) for v in value) if t)
+    if isinstance(value, (str, int, float)):
+        return str(value)
+    return ""
+
+
+def extract_form_fields(pdf: Any) -> List[Tuple[str, str]]:
+    """Filled AcroForm fields of an open pdfplumber PDF as (name, value) pairs (H9).
+
+    Empty fields and unticked boxes ("Off") are skipped; names are the full
+    dotted field names.
+    """
+    try:
+        acroform = resolve1(pdf.doc.catalog.get("AcroForm"))
+        fields = resolve1(acroform.get("Fields")) if acroform else None
+    except Exception:
+        logger.warning("Could not read the PDF form fields", exc_info=True)
+        return []
+    result: List[Tuple[str, str]] = []
+
+    def walk(refs: Any, prefix: str) -> None:
+        for ref in resolve1(refs) or []:
+            node = resolve1(ref)
+            if not isinstance(node, dict):
+                continue
+            part = _form_value_text(node.get("T")) if node.get("T") is not None else ""
+            name = f"{prefix}.{part}" if prefix and part else (part or prefix)
+            if "Kids" in node:
+                walk(node["Kids"], name)
+            if "V" in node and part:
+                value = _form_value_text(node["V"]).strip()
+                if value and value != "Off":
+                    result.append((name, value))
+
+    walk(fields, "")
+    return result
 
 
 @dataclass
@@ -91,6 +145,7 @@ class PDFParseResult:
     total_pages: int
     pages: List[PDFPage]
     error: Optional[str] = None
+    form_fields: List[Tuple[str, str]] = field(default_factory=list)
     
     @property
     def pages_extracted(self) -> int:
@@ -106,6 +161,11 @@ class PDFParseResult:
         
         for page in self.pages:
             parts.append(page.to_markdown(include_page_headers))
+        
+        if self.form_fields:
+            parts.append("=== Form fields ===\n" + "\n".join(
+                f"{name}: {value}" for name, value in self.form_fields
+            ))
         
         return "\n\n".join(parts)
     
@@ -197,7 +257,8 @@ class PDFParser:
                 return PDFParseResult(
                     filename=filename,
                     total_pages=total_pages,
-                    pages=extracted_pages
+                    pages=extracted_pages,
+                    form_fields=extract_form_fields(pdf),
                 )
                 
         except Exception as e:
@@ -323,7 +384,8 @@ class PDFParser:
                 return PDFParseResult(
                     filename=filename,
                     total_pages=total_pages,
-                    pages=extracted_pages
+                    pages=extracted_pages,
+                    form_fields=extract_form_fields(pdf),
                 )
                 
         except Exception as e:

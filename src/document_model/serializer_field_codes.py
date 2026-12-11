@@ -9,12 +9,20 @@ from typing import Dict, List, Optional, Set, Tuple
 
 logger = logging.getLogger(__name__)
 
-from .serializer_common import _sanitize_for_xml
+from .serializer_common import (
+    MOVE_BLOCK_RE,
+    PLACEHOLDER_RE,
+    _sanitize_for_xml,
+    first_element,
+    is_text_box_marker,
+    strip_text_boxes,
+    top_level_text_box_runs,
+)
+from .utils import find_run_start
 
 # Matches an XML start/end/self-closing tag. Used to check that a paragraph
 # content fragment has balanced runs after field-code restoration (M9e Layer B).
 _TAG_RE = re.compile(r"<(/?)([\w:.-]+)([^>]*?)(/?)>")
-
 
 def _fragment_runs_balanced(xml: str) -> bool:
     """Return True if every element open tag in ``xml`` is properly closed.
@@ -36,6 +44,27 @@ def _fragment_runs_balanced(xml: str) -> bool:
                 return False
             stack.pop()
     return not stack
+
+_REVISION_OPEN_RE = re.compile(r'<w:(?:ins|del|moveFrom|moveTo)[\s>]')
+
+
+def _deleted_field_xml(field_xml: str) -> Optional[str]:
+    """``field_xml`` as Word writes a deleted field: ``w:t`` → ``w:delText``,
+    ``w:instrText`` → ``w:delInstrText``. For use inside an enclosing ``<w:del>``.
+
+    Returns None when the field carries its own tracked changes (a ``w:del``
+    cannot nest inside the enclosing one).
+    """
+    if '<w:txbxContent' in field_xml:
+        # A text box (H17): Word keeps its own text unchanged inside the deleted run.
+        return None if _REVISION_OPEN_RE.search(strip_text_boxes(field_xml)) else field_xml
+    if _REVISION_OPEN_RE.search(field_xml):
+        return None
+    xml = re.sub(r'<w:t(?=[\s>])', '<w:delText', field_xml)
+    xml = xml.replace('</w:t>', '</w:delText>')
+    xml = re.sub(r'<w:instrText(?=[\s>])', '<w:delInstrText', xml)
+    return xml.replace('</w:instrText>', '</w:delInstrText>')
+
 
 class SerializerFieldCodesMixin:
     """Mixin providing serializer methods."""
@@ -186,13 +215,34 @@ class SerializerFieldCodesMixin:
         return modified_xml, field_codes, visible_text
     
     def _extract_visible_text_from_para_xml(self, para_xml: str) -> str:
-        """Extract visible text from paragraph XML (excluding deleted text)."""
+        """Extract visible text from paragraph XML (excluding deleted and moved text)."""
         # Remove deleted text
-        para_without_del = re.sub(r'<w:delText[^>]*>.*?</w:delText>', '', para_xml, flags=re.DOTALL)
+        para_without_del = re.sub(r'<w:delText[^>]*>.*?</w:delText>', '', strip_text_boxes(para_xml), flags=re.DOTALL)
+        para_without_del = MOVE_BLOCK_RE.sub('', para_without_del)
         # Extract all text
         text_parts = re.findall(r'<w:t[^>]*>([^<]*)</w:t>', para_without_del)
         return ''.join(text_parts)
     
+    def _visible_text_with_box_markers(self, para_content: str, field_codes: Dict[str, str]) -> str:
+        """Visible text of ``para_content`` with each text box directly in it as its marker (H17).
+
+        Markers follow the paragraph's text boxes in order, as the parser assigned them.
+        """
+        markers = [ph for ph in field_codes if is_text_box_marker(ph)]
+        spans = top_level_text_box_runs(para_content) if markers else []
+        if len(spans) != len(markers):
+            if markers:
+                logger.warning("Paragraph has %d text box(es) for %d marker(s)", len(spans), len(markers))
+            return self._extract_visible_text_from_para_xml(para_content)
+        parts = []
+        pos = 0
+        for (start, end), marker in zip(spans, markers):
+            parts.append(para_content[pos:start])
+            parts.append(f'<w:r><w:t>{marker}</w:t></w:r>')
+            pos = end
+        parts.append(para_content[pos:])
+        return self._extract_visible_text_from_para_xml(''.join(parts))
+
     def _extract_field_display_text(self, field_code_xml: str) -> str:
         """
         Extract the display text from a field code XML fragment.
@@ -200,6 +250,7 @@ class SerializerFieldCodesMixin:
         The display text is the content of <w:t> elements between the
         "separate" marker and the "end" marker.
         """
+        field_code_xml = strip_text_boxes(field_code_xml)  # a text box has no display text (H17)
         # Find the separate marker
         sep_match = re.search(
             r'<w:fldChar[^>]*w:fldCharType="separate"[^>]*/?>',
@@ -224,7 +275,9 @@ class SerializerFieldCodesMixin:
         text_parts = re.findall(r'<w:t[^>]*>([^<]*)</w:t>', display_region)
         return ''.join(text_parts)
     
-    def _restore_field_codes(self, content_xml: str, field_codes: Dict[str, str]) -> str:
+    def _restore_field_codes(
+        self, content_xml: str, field_codes: Dict[str, str], para_id: Optional[str] = None
+    ) -> str:
         """Restore field codes, guaranteeing the fragment stays structurally valid.
 
         M9e Layer B (safety net). ``_restore_field_codes_unsafe`` does the actual
@@ -236,12 +289,15 @@ class SerializerFieldCodesMixin:
         is *cleanly degraded* to its citation display text (static, no live field)
         rather than emitting broken runs. Worst case is a citation that becomes
         static text — never an unopenable file.
+
+        H3: each degrade is also appended to ``self.degraded_fields`` (when the
+        host serializer has it) so callers can report it.
         """
         result = content_xml
         for placeholder, original_xml in field_codes.items():
             if placeholder not in result:
                 continue
-            candidate = self._restore_field_codes_unsafe(result, {placeholder: original_xml})
+            candidate = self._restore_field_codes_unsafe(result, {placeholder: original_xml}, para_id)
             if _fragment_runs_balanced(candidate):
                 result = candidate
                 continue
@@ -253,15 +309,22 @@ class SerializerFieldCodesMixin:
                 "citation as static text %r (M9e safety net)",
                 placeholder, display,
             )
+            degraded = getattr(self, "degraded_fields", None)
+            if degraded is not None:
+                degraded.append(
+                    {"para_id": para_id, "placeholder": placeholder, "display_text": display}
+                )
         return result
 
-    def _restore_field_codes_unsafe(self, content_xml: str, field_codes: Dict[str, str]) -> str:
+    def _restore_field_codes_unsafe(
+        self, content_xml: str, field_codes: Dict[str, str], para_id: Optional[str] = None
+    ) -> str:
         """
         Restore field code placeholders with original XML.
         
         Finds the <w:r> element containing each placeholder and replaces it entirely.
-        For inserted text (inside <w:ins>), we need to also remove the <w:ins> wrapper
-        to properly insert the field code.
+        Inserted placeholders stay inside their <w:ins>; deleted ones (in
+        <w:delText>) become the field in deleted form.
         """
         result = content_xml
         
@@ -273,7 +336,7 @@ class SerializerFieldCodesMixin:
                 placeholder_pos = result.find(placeholder)
                 
                 # Find the <w:r> element that contains this placeholder
-                run_start = result.rfind('<w:r', 0, placeholder_pos)
+                run_start = find_run_start(result, placeholder_pos)
                 if run_start == -1:
                     logger.warning("Field code #%d: could not find <w:r> for %s", occurrence, placeholder)
                     result = result.replace(placeholder, '', 1)
@@ -311,6 +374,24 @@ class SerializerFieldCodesMixin:
                 
                 # Extract the full run XML
                 run_xml = result[run_start:run_end]
+
+                del_match = re.search(r'<w:delText[^>]*>([^<]*)</w:delText>', run_xml)
+                if del_match and placeholder in del_match.group(1):
+                    deleted = _deleted_field_xml(original_xml)
+                    if deleted is None:
+                        display = self._extract_field_display_text(original_xml)
+                        logger.warning(
+                            "Field code %s carries its own tracked changes; deleted as static text %r",
+                            placeholder, display,
+                        )
+                        result = result.replace(placeholder, html.escape(display or ""), 1)
+                        degraded = getattr(self, "degraded_fields", None)
+                        if degraded is not None:
+                            degraded.append({"para_id": para_id, "placeholder": placeholder, "display_text": display})
+                        continue
+                    logger.debug("Field code #%d: restored %s as a deleted field", occurrence, placeholder)
+                    result = result[:run_start] + deleted + result[run_end:]
+                    continue
                 
                 # Extract text from <w:t> element within this run
                 t_match = re.search(r'<w:t[^>]*>([^<]*)</w:t>', run_xml)
@@ -329,26 +410,30 @@ class SerializerFieldCodesMixin:
                 
                 before_text = full_text[:ph_idx]
                 after_text = full_text[ph_idx + len(placeholder):]
+                rpr = first_element(run_xml, 'rPr')
                 
-                # Build replacement: text before (if any) + field code + text after (if any)
+                # Build replacement: text before (if any) + field code + text after (if any).
+                # before_text / after_text come from the run's XML and are already escaped.
                 replacement_parts = []
                 
                 if before_text:
                     replacement_parts.append(
-                        f'<w:r><w:t xml:space="preserve">{html.escape(before_text)}</w:t></w:r>'
+                        f'<w:r>{rpr}<w:t xml:space="preserve">{before_text}</w:t></w:r>'
                     )
                 
                 replacement_parts.append(original_xml)
                 
                 if after_text:
                     replacement_parts.append(
-                        f'<w:r><w:t xml:space="preserve">{html.escape(after_text)}</w:t></w:r>'
+                        f'<w:r>{rpr}<w:t xml:space="preserve">{after_text}</w:t></w:r>'
                     )
                 
                 replacement = ''.join(replacement_parts)
                 
-                # If inside <w:ins>, replace the entire ins wrapper
-                if ins_wrapper:
+                # Inside <w:ins>, the field stays in that insertion so rejecting
+                # it removes the field too; a field with its own revision marks
+                # cannot nest there, so it replaces the wrapper (untracked)
+                if ins_wrapper and _REVISION_OPEN_RE.search(strip_text_boxes(original_xml)):
                     start_pos, end_pos = ins_wrapper
                     logger.debug("Field code #%d: restored %s (was inside <w:ins>)", occurrence, placeholder)
                     result = result[:start_pos] + replacement + result[end_pos:]
@@ -376,12 +461,14 @@ class SerializerFieldCodesMixin:
         """
         segments: List[Tuple[str, str, int]] = []
         pos = 0
-        for m in re.finditer(r'\[CITATION_\d+\]', text):
+        for m in PLACEHOLDER_RE.finditer(text):
             if m.start() > pos:
                 chunk = text[pos:m.start()]
                 segments.append(('text', chunk, len(chunk)))
             placeholder = m.group(0)
-            if placeholder in field_codes:
+            if is_text_box_marker(placeholder) and placeholder in field_codes:
+                display_len = 0
+            elif placeholder in field_codes:
                 display = self._extract_field_display_text(field_codes[placeholder])
                 display_len = len(display) if display else len(placeholder)
             else:

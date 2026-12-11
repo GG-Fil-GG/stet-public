@@ -10,7 +10,7 @@ Formerly known as "Comment Addresser".
 from contextlib import asynccontextmanager
 
 from fastapi import FastAPI, Request
-from fastapi.responses import HTMLResponse, JSONResponse, Response
+from fastapi.responses import HTMLResponse, JSONResponse, RedirectResponse, Response
 from fastapi.staticfiles import StaticFiles
 from datetime import date
 
@@ -203,9 +203,15 @@ templates = get_templates()
 # get_session and save_session are imported from src.routes.state
 
 
-@app.get("/", response_class=HTMLResponse)
-async def index(request: Request):
-    """Render the main page with file upload."""
+@app.get("/")
+async def index():
+    """Default entry: the agentic workspace (M9c route flip)."""
+    return RedirectResponse("/workspace", status_code=307)
+
+
+@app.get("/legacy", response_class=HTMLResponse)
+async def legacy_index(request: Request):
+    """Render the legacy card UI (upload page), kept as a fallback."""
     return templates.TemplateResponse(
         request,
         "index.html",

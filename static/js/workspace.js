@@ -3,8 +3,9 @@
  * Drives the three-panel agentic UI against the JSON API in
  * src/routes/workspace.py. M6a adds a faithful read-only viewer: block-level
  * paragraphs, inline track changes (diff-insert/diff-delete), anchored comment
- * highlights, a side comments list, and click-linking between them. M6b adds
- * in-place paragraph editing via doc_editor.js + PATCH /document/paragraph.
+ * highlights, a side comments list, and click-linking between them. Stage 3 M3
+ * shows the document with docx-preview (preview.js) and keeps the M6a view as
+ * the fallback; the document is read-only (hand-editing retired).
  *
  * LLM credentials reuse the card UI's localStorage keys:
  *   llm_provider, openai_model, openai_api_key, ollama_url, ollama_model
@@ -23,9 +24,8 @@
     comments: [],
     agentRunning: false,
     showChatDetails: localStorage.getItem("ws_chat_show_details") === "1",
+    pageViewAvailable: false,
   };
-
-  let editingBlockEl = null;
 
   const $ = (id) => document.getElementById(id);
 
@@ -66,15 +66,38 @@
   // Toast
   // ----------------------------------------------------------------------- //
   let toastTimer = null;
+  const TOAST_COLORS = {
+    error: "bg-red-600",
+    success: "bg-emerald-600",
+    warning: "bg-amber-600",
+  };
   function toast(msg, kind = "info") {
     const el = $("ws-toast");
     el.textContent = msg;
     el.className =
       "fixed bottom-4 right-4 px-4 py-2 rounded-md shadow-lg text-sm text-white z-50 " +
-      (kind === "error" ? "bg-red-600" : kind === "success" ? "bg-emerald-600" : "bg-slate-700");
+      (TOAST_COLORS[kind] || "bg-slate-700");
     el.classList.remove("hidden");
     clearTimeout(toastTimer);
-    toastTimer = setTimeout(() => el.classList.add("hidden"), 3500);
+    toastTimer = setTimeout(() => el.classList.add("hidden"), kind === "warning" ? 9000 : 3500);
+  }
+
+  // H3: a save that kept citations as plain text (M9e safety net) warns instead
+  // of reporting plain success.
+  function saveToast(savedPath, data) {
+    const degraded = (data && data.degraded_citations) || [];
+    if (!degraded.length) {
+      toast(`Saved ${savedPath}`, "success");
+      return;
+    }
+    const paras = [...new Set(degraded.map((d) => d.para_id).filter(Boolean))];
+    const n = degraded.length;
+    toast(
+      `Saved ${savedPath}, but ${n} citation${n === 1 ? " was" : "s were"} kept as plain text` +
+        (paras.length ? ` (paragraph ${paras.join(", ")})` : "") +
+        ". Re-link them in EndNote or redo the edit.",
+      "warning"
+    );
   }
 
   // ----------------------------------------------------------------------- //
@@ -130,7 +153,7 @@
     const model =
       provider === "ollama"
         ? localStorage.getItem("ollama_model") || "llama3.1"
-        : localStorage.getItem("openai_model") || "gpt-5-mini";
+        : localStorage.getItem("openai_model") || "gpt-6.2-sol";
     return {
       provider,
       model,
@@ -226,8 +249,9 @@
     const modelSel = $("ws-model");
     modelSel.innerHTML = "";
     const p = cfg.providers.find((x) => x.id === provider);
-    const curModel = localStorage.getItem(`${provider}_model`) || (p && p.default_model);
     const models = (p && p.models) || [];
+    let curModel = localStorage.getItem(`${provider}_model`) || (p && p.default_model);
+    if (models.length && !models.some((m) => m.id === curModel)) curModel = p.default_model;
     if (models.length) {
       models.forEach((m) => {
         const opt = document.createElement("option");
@@ -238,8 +262,8 @@
       });
     } else {
       const opt = document.createElement("option");
-      opt.value = curModel || "gpt-5-mini";
-      opt.textContent = curModel || "gpt-5-mini";
+      opt.value = curModel || "gpt-6.2-sol";
+      opt.textContent = curModel || "gpt-6.2-sol";
       modelSel.appendChild(opt);
     }
   }
@@ -307,6 +331,7 @@
       state.openDocPath = null;
       $("ws-path").textContent = data.root;
       $("ws-path").title = data.root;
+      $("ws-refresh-files").disabled = false;
       renderTree();
       enableChat(false);
       clearDocument();
@@ -408,7 +433,9 @@
   function clearDocument() {
     state.openDocPath = null;
     state.comments = [];
-    editingBlockEl = null;
+    window.StetPreview.clear();
+    $("ws-document").classList.remove("is-preview");
+    $("ws-preview-notice").classList.add("hidden");
     $("ws-document-empty").classList.remove("hidden");
     $("ws-document-body").classList.add("hidden");
     $("ws-document-body").innerHTML = "";
@@ -417,6 +444,7 @@
     $("ws-save").disabled = true;
     $("ws-save-copy").disabled = true;
     $("ws-close").disabled = true;
+    updatePageViewButton();
     setUnsaved(false);
     document.querySelectorAll(".ws-tree-file.is-active").forEach((el) =>
       el.classList.remove("is-active")
@@ -435,9 +463,11 @@
       renderDocument(data);
       markActiveFile(state.openDocPath);
       setUnsaved(Boolean(data.document && data.document.unsaved_changes));
+      showRestoredNotice(data.document && data.document.restored_from_snapshot);
       $("ws-save").disabled = false;
       $("ws-save-copy").disabled = false;
       $("ws-close").disabled = false;
+      updatePageViewButton();
       enableChat(true);
     } catch (e) {
       // Switching away from a document with unsaved edits discards them — warn first.
@@ -462,20 +492,42 @@
     return Boolean(d && typeof d === "object" && d.error === "unsaved_changes");
   }
 
-  async function refreshDocument() {
+  // `silent` (mid-run live refresh, H2): no error toast. A refresh keeps the
+  // viewer's scroll position.
+  async function refreshDocument({ silent = false } = {}) {
     if (!state.openDocPath) return;
     try {
       const data = await api("GET", `/api/workspace/${state.workspaceId}/document`);
-      renderDocument(data);
+      await renderDocument(data, { keepScroll: true });
       setUnsaved(Boolean(data.document && data.document.unsaved_changes));
     } catch (e) {
-      toast(e.message, "error");
+      if (!silent) toast(e.message, "error");
     }
   }
 
-  function renderDocument(data) {
-    renderBlocks(data.blocks || []);
+  // Comments from the snapshot; the document from the preview copy, or the
+  // snapshot's blocks (read-only) if the preview cannot be shown.
+  async function renderDocument(data, { keepScroll = false } = {}) {
+    const scroller = $("ws-document").closest("main");
+    const scrollTop = scroller ? scroller.scrollTop : 0;
     renderComments(data.comments || []);
+    try {
+      const shown = await window.StetPreview.render(state.workspaceId, $("ws-preview"));
+      if (!shown) return;
+      $("ws-document-empty").classList.add("hidden");
+      $("ws-document-body").classList.add("hidden");
+      $("ws-document-body").innerHTML = "";
+      $("ws-preview-notice").classList.add("hidden");
+      $("ws-document").classList.add("is-preview");
+      window.StetPreview.shadeComments(state.comments);
+    } catch (e) {
+      console.warn("Preview could not be shown; using the simple view.", e);
+      window.StetPreview.clear();
+      $("ws-document").classList.remove("is-preview");
+      renderBlocks(data.blocks || []);
+      $("ws-preview-notice").classList.remove("hidden");
+    }
+    if (scroller) scroller.scrollTop = keepScroll ? scrollTop : 0;
   }
 
   function renderBlocks(blocks) {
@@ -499,19 +551,6 @@
     if (b.style) el.dataset.style = b.style;
 
     if (b.kind === "paragraph") {
-      const actions = document.createElement("div");
-      actions.className = "ws-para-actions";
-      const editBtn = document.createElement("button");
-      editBtn.type = "button";
-      editBtn.className = "ws-edit-btn";
-      editBtn.textContent = "Edit";
-      editBtn.onclick = (e) => {
-        e.stopPropagation();
-        startEditParagraph(el, b);
-      };
-      actions.appendChild(editBtn);
-      el.appendChild(actions);
-
       const content = document.createElement("div");
       content.className = "ws-para-content";
       content.innerHTML = b.html || "";
@@ -521,63 +560,6 @@
       el.innerHTML = b.html || "";
     }
     return el;
-  }
-
-  function replaceBlockContent(blockEl, block) {
-    blockEl.dataset.paraId = block.para_id;
-    if (block.style) blockEl.dataset.style = block.style;
-    else delete blockEl.dataset.style;
-    const content = blockEl.querySelector(".ws-para-content");
-    if (content) content.innerHTML = block.html || "";
-    markResolvedAnchors();
-  }
-
-  function startEditParagraph(blockEl, block) {
-    if (editingBlockEl) return;
-    if (!window.createParagraphEditor) {
-      toast("Editor not ready — please reload the page", "error");
-      return;
-    }
-
-    editingBlockEl = blockEl;
-    const contentEl = blockEl.querySelector(".ws-para-content");
-    const actionsEl = blockEl.querySelector(".ws-para-actions");
-    const savedHtml = contentEl.innerHTML;
-    if (actionsEl) actionsEl.classList.add("hidden");
-
-    contentEl.innerHTML = "";
-    const editorHost = document.createElement("div");
-    const editorId = `ws-editor-${block.para_id}`;
-    editorHost.id = editorId;
-    contentEl.appendChild(editorHost);
-    blockEl.classList.add("is-editing");
-
-    window.createParagraphEditor(editorId, block.text, {
-      onSave: async (newText) => {
-        try {
-          const data = await api(
-            "PATCH",
-            `/api/workspace/${state.workspaceId}/document/paragraph/${block.para_id}`,
-            { new_text: newText, track_changes: true }
-          );
-          replaceBlockContent(blockEl, data.block);
-          setUnsaved(Boolean(data.unsaved_changes));
-          if (actionsEl) actionsEl.classList.remove("hidden");
-          blockEl.classList.remove("is-editing");
-          editingBlockEl = null;
-          toast("Paragraph saved", "success");
-        } catch (e) {
-          toast(e.message, "error");
-          return false;
-        }
-      },
-      onCancel: () => {
-        contentEl.innerHTML = savedHtml;
-        if (actionsEl) actionsEl.classList.remove("hidden");
-        blockEl.classList.remove("is-editing");
-        editingBlockEl = null;
-      },
-    });
   }
 
   function renderComments(comments) {
@@ -598,22 +580,32 @@
           (c) => `
         <div class="ws-comment-entry${c.is_reply ? " is-reply" : ""}">
           <div class="ws-comment-author">${escapeHtml(c.author || "—")}${c.is_reply ? " ↳" : ""}</div>
-          <div class="ws-comment-text">${escapeHtml(c.text)}</div>
+          <div class="ws-comment-text">${commentTextHtml(c)}</div>
         </div>`
         )
         .join("");
       card.innerHTML =
         `<div class="ws-comment-head"><span class="ws-comment-status">${
           t.status === "resolved" ? "✓ resolved" : "● open"
-        }</span></div>` +
-        (t.referenced_text
-          ? `<div class="ws-comment-quote">“${escapeHtml(t.referenced_text)}”</div>`
-          : "") +
-        entries;
+        }</span></div>` + entries;
       card.onclick = () => scrollToAnchor(t.thread_id);
       rail.appendChild(card);
     });
     markResolvedAnchors();
+  }
+
+  // Bold / italic / highlight from the comment's segments; plain text otherwise.
+  function commentTextHtml(c) {
+    if (!c.segments || !c.segments.length) return escapeHtml(c.text);
+    return c.segments
+      .map((s) => {
+        let html = escapeHtml(s.text);
+        if (s.highlight) html = `<mark class="ws-comment-highlight">${html}</mark>`;
+        if (s.italic) html = `<em>${html}</em>`;
+        if (s.bold) html = `<strong>${html}</strong>`;
+        return html;
+      })
+      .join("");
   }
 
   function markResolvedAnchors() {
@@ -626,6 +618,11 @@
 
   // Click a comment card → reveal its anchor in the document (and vice versa).
   function scrollToAnchor(threadId) {
+    if (window.StetPreview.active()) {
+      window.StetPreview.revealComment(threadId);
+      flashCard(threadId);
+      return;
+    }
     const sp = document.querySelector(
       `#ws-document-body .ws-comment-ref[data-comment-ids~="${cssEscape(threadId)}"]`
     );
@@ -657,6 +654,87 @@
   function setUnsaved(flag) {
     state.unsaved = Boolean(flag);
     $("ws-unsaved").classList.toggle("hidden", !flag);
+    // "Discard unsaved" is only meaningful while there are unsaved edits.
+    $("ws-revert").classList.toggle("hidden", !flag);
+    if (!flag) showRestoredNotice(null);
+  }
+
+  // H8: opening a document can restore unsaved edits from an earlier session.
+  function showRestoredNotice(restored) {
+    const bar = $("ws-restored");
+    if (!restored) {
+      bar.classList.add("hidden");
+      return;
+    }
+    const when = restored.saved_at ? new Date(restored.saved_at) : null;
+    const label = when && !isNaN(when)
+      ? when.toLocaleString(undefined, { day: "numeric", month: "short", hour: "2-digit", minute: "2-digit" })
+      : "an earlier session";
+    $("ws-restored-text").textContent = `Unsaved edits from ${label} were restored.`;
+    bar.classList.remove("hidden");
+  }
+
+  async function revertDocument() {
+    if (!state.openDocPath || !state.unsaved) return;
+    const ok = await confirmModal(
+      `Discard unsaved changes to "${state.openDocPath}" and reload the saved file from disk?`
+    );
+    if (!ok) return;
+    try {
+      const data = await api(
+        "POST",
+        `/api/workspace/${state.workspaceId}/document/revert`
+      );
+      renderDocument(data);
+      setUnsaved(false);
+      toast("Reverted to the saved file", "success");
+    } catch (e) {
+      toast(e.message, "error");
+    }
+  }
+
+  // ----------------------------------------------------------------------- //
+  // Page view (LibreOffice PDF, on demand)
+  // ----------------------------------------------------------------------- //
+  async function checkPageView() {
+    try {
+      const data = await api("GET", "/api/workspace/page-view/available");
+      state.pageViewAvailable = Boolean(data.available);
+    } catch (e) {
+      state.pageViewAvailable = false;
+    }
+    updatePageViewButton();
+  }
+
+  function updatePageViewButton() {
+    $("ws-page-view").classList.toggle("hidden", !(state.pageViewAvailable && state.openDocPath));
+  }
+
+  async function makePageView() {
+    if (!state.openDocPath) return;
+    const btn = $("ws-page-view");
+    const label = btn.textContent;
+    btn.disabled = true;
+    btn.textContent = "Making page view…";
+    const desktop = window.pywebview && window.pywebview.api && window.pywebview.api.open_page_view;
+    // Browsers only allow a new tab during the click, not after the conversion finishes.
+    const tab = desktop ? null : window.open("", "_blank");
+    try {
+      const data = await api("POST", `/api/workspace/${state.workspaceId}/document/page-view`);
+      if (desktop) {
+        await window.pywebview.api.open_page_view(data.path);
+      } else if (tab) {
+        tab.location.href = data.url;
+      } else {
+        window.open(data.url, "_blank");
+      }
+    } catch (e) {
+      if (tab) tab.close();
+      toast(e.message, "error");
+    } finally {
+      btn.disabled = false;
+      btn.textContent = label;
+    }
   }
 
   // ----------------------------------------------------------------------- //
@@ -673,7 +751,7 @@
       });
       state.openDocPath = (data.document && data.document.path) || state.openDocPath;
       setUnsaved(false);
-      toast(`Saved ${state.openDocPath}`, "success");
+      saveToast(state.openDocPath, data);
     } catch (e) {
       toast(e.message, "error");
     }
@@ -698,7 +776,11 @@
       setUnsaved(false);
       await reloadFiles();
       markActiveFile(state.openDocPath);
-      toast(`Copy saved → ${state.openDocPath} (now active)`, "success");
+      if (data.degraded_citations && data.degraded_citations.length) {
+        saveToast(`a copy → ${state.openDocPath}`, data);
+      } else {
+        toast(`Copy saved → ${state.openDocPath} (now active)`, "success");
+      }
     } catch (e) {
       toast(e.message, "error");
     }
@@ -730,10 +812,13 @@
   }
 
   async function reloadFiles() {
+    if (!state.workspaceId) return;
     try {
       const data = await api("GET", `/api/workspace/${state.workspaceId}/files`);
       state.files = data.files || [];
       renderTree();
+      // renderTree rebuilds the tree, so re-apply the open-document highlight.
+      if (state.openDocPath) markActiveFile(state.openDocPath);
     } catch (_) {
       /* non-fatal */
     }
@@ -742,6 +827,10 @@
   // ----------------------------------------------------------------------- //
   // Agent chat (M7: persisted turn log, cancel, details toggle)
   // ----------------------------------------------------------------------- //
+  const CHAT_PLACEHOLDER_READY = "Ask Stet to do something…";
+  const CHAT_PLACEHOLDER_NO_DOC = "Open a document to chat with Stet…";
+  const CHAT_PLACEHOLDER_RUNNING = "Stet is working…";
+
   function setAgentRunning(running) {
     state.agentRunning = running;
     $("ws-chat-stop").classList.toggle("hidden", !running);
@@ -749,8 +838,11 @@
     if (running) {
       $("ws-chat-input").disabled = true;
       $("ws-chat-send").disabled = true;
+      $("ws-chat-input").placeholder = CHAT_PLACEHOLDER_RUNNING;
     } else if (state.openDocPath) {
       enableChat(true);
+    } else {
+      enableChat(false);
     }
   }
 
@@ -758,6 +850,10 @@
     if (state.agentRunning) return;
     $("ws-chat-input").disabled = !on;
     $("ws-chat-send").disabled = !on;
+    // Make the gating obvious: the box is only usable once a document is open.
+    $("ws-chat-input").placeholder = on
+      ? CHAT_PLACEHOLDER_READY
+      : CHAT_PLACEHOLDER_NO_DOC;
   }
 
   function showChatPlaceholder() {
@@ -843,9 +939,73 @@
     return "";
   }
 
+  // H3: citation badges under an edit step — degraded (warning) and removed (note).
+  function stepCitationNotes(step) {
+    if (step.error || !step.result) return "";
+    const r = step.result;
+    const rows = (r.degraded_citations || []).map(
+      (d) =>
+        `<div class="ws-step-note ws-step-warn">⚠ citation ${escapeHtml(
+          d.display_text || d.placeholder
+        )} will be saved as plain text</div>`
+    );
+    (r.removed_citations || []).forEach((ph, i) => {
+      const text = (r.removed_citation_texts || [])[i] || ph;
+      rows.push(`<div class="ws-step-note">citation ${escapeHtml(text)} removed</div>`);
+    });
+    if (r.unchanged) rows.push(`<div class="ws-step-note">no change</div>`);
+    if (r.thread_edited === false) rows.push(`<div class="ws-step-note">reply only, no edit</div>`);
+    if (step.tool === "resolve_tracked_changes") {
+      const verb = "accepted" in r ? "accepted" : "rejected";
+      const n = r[verb] || 0;
+      const paras = (r.para_ids || []).length;
+      let line = `${verb} ${n} tracked change${n === 1 ? "" : "s"} in ${paras} paragraph${paras === 1 ? "" : "s"}`;
+      if ((r.skipped || []).length) line += `, ${r.skipped.length} skipped`;
+      rows.push(`<div class="ws-step-note">${escapeHtml(line)}</div>`);
+    }
+    return rows.join("");
+  }
+
+  // Always-visible per-turn line, e.g. "91 tool steps (14 edits, 12 replies)" (H2).
+  function stepsSummaryText(steps) {
+    const plural = (n, one, many = `${one}s`) => `${n} ${n === 1 ? one : many}`;
+    const okCount = (tool) => steps.filter((s) => !s.error && s.tool === tool).length;
+    const parts = [];
+    const edits = okCount("edit_paragraph");
+    const replies = okCount("add_comment_reply");
+    const comments = okCount("add_comment");
+    const failed = steps.filter((s) => s.error).length;
+    const citationCount = (key) =>
+      steps.reduce((n, s) => n + ((!s.error && s.result && s.result[key]) || []).length, 0);
+    const degraded = citationCount("degraded_citations");
+    const removed = citationCount("removed_citations");
+    const replyOnly = steps.filter((s) => !s.error && s.result && s.result.thread_edited === false).length;
+    const unchanged = steps.filter((s) => !s.error && s.result && s.result.unchanged).length;
+    if (edits) parts.push(plural(edits, "edit") + (unchanged ? ` (${unchanged} without change)` : ""));
+    if (replies) parts.push(plural(replies, "reply", "replies"));
+    if (replyOnly) parts.push(`${plural(replyOnly, "reply", "replies")} without an edit`);
+    if (comments) parts.push(plural(comments, "comment"));
+    if (failed) parts.push(`${failed} failed`);
+    if (degraded) parts.push(`⚠ ${plural(degraded, "citation warning")}`);
+    if (removed) parts.push(`${plural(removed, "citation")} removed`);
+    return plural(steps.length, "tool step") + (parts.length ? ` (${parts.join(", ")})` : "");
+  }
+
+  function setStepsOpen(summaryBtn, open) {
+    const list = summaryBtn.nextElementSibling;
+    if (list && list.classList.contains("ws-msg-steps")) list.classList.toggle("hidden", !open);
+    summaryBtn.setAttribute("aria-expanded", open ? "true" : "false");
+    summaryBtn.textContent = `${open ? "▾" : "▸"} ${summaryBtn.dataset.summary}`;
+  }
+
   function renderSteps(steps) {
     if (!steps || !steps.length) return "";
-    const hidden = state.showChatDetails ? "" : " hidden";
+    const open = state.showChatDetails;
+    const hidden = open ? "" : " hidden";
+    const summary = escapeHtml(stepsSummaryText(steps));
+    const summaryBtn =
+      `<button type="button" class="ws-steps-summary" data-summary="${summary}" ` +
+      `aria-expanded="${open}">${open ? "▾" : "▸"} ${summary}</button>`;
     const rows = steps
       .map((s) => {
         const status = s.error
@@ -856,24 +1016,30 @@
             ? `<span class="ws-step-code">${escapeHtml(s.error.error)}</span>`
             : "";
         const link = stepDocumentLink(s);
-        return `<div class="ws-msg-step">${status}<code>${escapeHtml(s.tool)}</code>${code}${link}</div>`;
+        const notes = stepCitationNotes(s);
+        return `<div class="ws-msg-step">${status}<code>${escapeHtml(s.tool)}</code>${code}${link}</div>${notes}`;
       })
       .join("");
-    return `<div class="ws-msg-steps${hidden}">${rows}</div>`;
+    return `${summaryBtn}<div class="ws-msg-steps${hidden}">${rows}</div>`;
+  }
+
+  function agentTextHtml(text) {
+    if (!text) return "";
+    return window.renderChatMarkdown ? window.renderChatMarkdown(text) : escapeHtml(text);
   }
 
   function appendAgentTurn(turn) {
-    const text = turn.final_text ? escapeHtml(turn.final_text) : "";
+    const text = agentTextHtml(turn.final_text);
     let html = statusBanner(turn.status, turn.steps);
-    html += `<div>${text || "<em class='text-slate-400'>(no message)</em>"}</div>`;
+    html += `<div class="ws-msg-text">${text || "<em class='text-slate-400'>(no message)</em>"}</div>`;
     html += renderSteps(turn.steps);
     return appendMessage(html, "ws-msg-agent");
   }
 
   function renderResult(result) {
-    const text = result.final_text ? escapeHtml(result.final_text) : "";
+    const text = agentTextHtml(result.final_text);
     let html = statusBanner(result.status, result.steps);
-    html += `<div>${text || "<em class='text-slate-400'>(no message)</em>"}</div>`;
+    html += `<div class="ws-msg-text">${text || "<em class='text-slate-400'>(no message)</em>"}</div>`;
     html += renderSteps(result.steps);
     const msgEl = appendMessage(html, "ws-msg-agent");
 
@@ -945,6 +1111,12 @@
   }
 
   function scrollToParagraph(paraId) {
+    if (window.StetPreview.active()) {
+      if (!window.StetPreview.revealParagraph(paraId)) {
+        toast("That paragraph is not shown in the preview.", "error");
+      }
+      return;
+    }
     const el = document.querySelector(
       `#ws-document-body [data-para-id="${cssEscape(paraId)}"]`
     );
@@ -957,6 +1129,11 @@
   }
 
   function onChatStepClick(e) {
+    const summary = e.target.closest(".ws-steps-summary");
+    if (summary) {
+      setStepsOpen(summary, summary.getAttribute("aria-expanded") !== "true");
+      return;
+    }
     const btn = e.target.closest(".ws-step-link");
     if (!btn) return;
     e.preventDefault();
@@ -970,17 +1147,32 @@
   function toggleChatDetails(on) {
     state.showChatDetails = on;
     localStorage.setItem("ws_chat_show_details", on ? "1" : "0");
-    document.querySelectorAll(".ws-msg-steps").forEach((el) => {
-      el.classList.toggle("hidden", !on);
+    document.querySelectorAll("#ws-chat-messages .ws-steps-summary").forEach((btn) => {
+      setStepsOpen(btn, on);
     });
   }
 
   // Live progress while a run is in flight (M9c-prep): poll the cheap progress
   // route and replace the static "Thinking…" placeholder with the steps so far.
   // The run response stays authoritative; poll errors are ignored.
+  // H2: when `doc_revision` (successful edits so far) grows, re-render the
+  // document silently.
   function startProgressPolling(thinkingEl) {
+    let shownRevision = 0;
+    let refreshing = false;
+    const maybeRefreshDocument = async (revision) => {
+      if (!revision || revision <= shownRevision || refreshing) return;
+      shownRevision = revision;
+      refreshing = true;
+      try {
+        await refreshDocument({ silent: true });
+      } finally {
+        refreshing = false;
+      }
+    };
     const render = (data) => {
       if (!data || !data.running || !data.step_count) return;
+      maybeRefreshDocument(data.doc_revision);
       const rows = data.steps
         .slice(-6)
         .map((s) => `<div>${s.ok ? "✓" : "✗"} ${escapeHtml(s.tool)}</div>`)
@@ -1082,9 +1274,19 @@
     loadLLMConfig();
 
     $("ws-open-folder").onclick = openFolder;
+    $("ws-refresh-files").onclick = reloadFiles;
     $("ws-save").onclick = saveDocument;
+    $("ws-revert").onclick = revertDocument;
+    $("ws-restored-discard").onclick = revertDocument;
+    $("ws-restored-dismiss").onclick = () => showRestoredNotice(null);
     $("ws-save-copy").onclick = saveCopy;
     $("ws-close").onclick = () => closeDocument();
+
+    // Pick up external file changes (deletes/adds on disk) when the window
+    // regains focus — there is no filesystem watcher.
+    window.addEventListener("focus", () => {
+      if (state.workspaceId && !state.agentRunning) reloadFiles();
+    });
     $("ws-chat-send").onclick = sendChat;
     $("ws-chat-stop").onclick = stopAgent;
     $("ws-chat-clear").onclick = clearChatPanel;
@@ -1102,6 +1304,13 @@
       const ids = (sp.dataset.commentIds || "").split(/\s+/).filter(Boolean);
       if (ids.length) scrollToComment(ids[0]);
     });
+    // Same in the preview: commented text is a range, not an element.
+    $("ws-preview").addEventListener("click", (e) => {
+      const threadId = window.StetPreview.threadAt(e);
+      if (threadId) scrollToComment(threadId);
+    });
+    $("ws-page-view").onclick = makePageView;
+    checkPageView();
 
     $("ws-chat-input").onkeydown = (e) => {
       if (e.key === "Enter" && !e.shiftKey) {

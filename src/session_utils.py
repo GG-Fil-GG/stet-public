@@ -252,6 +252,17 @@ def get_threads_from_session(session: Dict[str, Any]) -> list:
     else:
         return session.get("thread_objects", [])
 
+def legacy_cell_paragraph(cell) -> 'Paragraph':
+    """The card UI's view of a table cell: one plain paragraph with the first paragraph's id and the cell's text."""
+    from src.document_model.paragraph import Paragraph, Run
+
+    text = cell.text
+    first = cell.paragraphs[0] if cell.paragraphs else None
+    return Paragraph(
+        para_id=cell.para_id, text_id=first.text_id if first else '', runs=[Run(text=text)] if text else []
+    )
+
+
 def build_paragraph_cache_from_model(model: 'DocumentModel') -> list:
     """
     Build a paragraph cache compatible with the legacy format from a DocumentModel.
@@ -288,7 +299,7 @@ def build_paragraph_cache_from_model(model: 'DocumentModel') -> list:
                 cell_display_texts = []
                 cell_formatted_htmls = []
                 cell_display_formatted_htmls = []
-                for cell in row:
+                for cell in map(legacy_cell_paragraph, row):
                     # plain_text has placeholders, raw_text has original display
                     # to_html() generates HTML with formatting tags
                     # to_display_html() does the same but with display text
@@ -439,7 +450,8 @@ def build_thread_target_indices_from_model(model: 'DocumentModel') -> Dict[str, 
             for row in element.rows:
                 # Map ALL cell para_ids in this row to the row's cache index
                 for cell in row:
-                    para_id_to_cache_idx[cell.para_id] = cache_idx
+                    for para in cell.paragraphs:
+                        para_id_to_cache_idx[para.para_id] = cache_idx
                 cache_idx += 1
         elif isinstance(element, Paragraph):
             para_id_to_cache_idx[element.para_id] = cache_idx
@@ -495,7 +507,7 @@ def convert_placeholders_to_display(
     import re
     
     # Quick check - if no placeholders, return as-is
-    if '[CITATION_' not in text:
+    if '[CITATION_' not in text and '[TEXT_BOX_' not in text:
         return text
     
     result = text

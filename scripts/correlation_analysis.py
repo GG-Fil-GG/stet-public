@@ -186,10 +186,10 @@ def get_thread_structure(docx_path):
 
 
 def main():
-    output_dir = Path(__file__).parent.parent / "output" / "example_manuscript"
+    output_dir = Path(__file__).parent.parent / "output" / "landiolol_sepsis_pms_ora_1st_draft"
     session_path = output_dir / "session.json"
-    original_docx = output_dir / "example_manuscript.docx"
-    exported_docx = output_dir / "example_manuscript_with_replies.docx"
+    original_docx = output_dir / "250731_Landiolol Sepsis PMS ORA_1st draft_20250821ONO.docx"
+    exported_docx = output_dir / "250731_Landiolol Sepsis PMS ORA_1st draft_20250821ONO_with_replies.docx"
     
     # Load data
     with open(session_path) as f:

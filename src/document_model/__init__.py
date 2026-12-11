@@ -19,6 +19,7 @@ from .model import (
     DocumentProperties,
     StyleStore,
     Table,
+    TableCell,
 )
 
 # Paragraph and formatting
@@ -87,6 +88,7 @@ __all__ = [
     'DocumentProperties',
     'StyleStore',
     'Table',
+    'TableCell',
     
     # Paragraph
     'Paragraph',

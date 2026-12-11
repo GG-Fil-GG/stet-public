@@ -12,9 +12,12 @@ handler registered in ``main.py``.
 from __future__ import annotations
 
 import asyncio
+import json
+import re
 from pathlib import Path
 
-from fastapi import APIRouter, HTTPException
+from fastapi import APIRouter, HTTPException, Response
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 
 from src.agent import (
@@ -26,6 +29,7 @@ from src.agent import (
     tools,
 )
 from src.agent.loop import AgentResult
+from src.agent.registry import TOOLS
 from src.agent.run_transcript import RunTranscript, new_transcript_path
 from src.workspace import config as ws_config
 from src.workspace import (
@@ -36,6 +40,7 @@ from src.workspace import (
     render_document,
     save_config,
 )
+from src.workspace import page_view, preview
 from src.workspace.chat_log import ChatTurn
 from src.workspace.state import close_workspace
 
@@ -100,12 +105,6 @@ class ConfigUpdate(BaseModel):
     context_token_budget: int | None = None
 
 
-class ParagraphEditRequest(BaseModel):
-    new_text: str
-    track_changes: bool = True
-    author: str = "Stet"
-
-
 # --------------------------------------------------------------------------- #
 # Helpers
 # --------------------------------------------------------------------------- #
@@ -141,11 +140,13 @@ def _build_loop(
         client,
         model=session.document,
         workspace_root=session.workspace_root,
+        state_dir=session.stet_dir,
         checkpoint_store=session.checkpoint_store,
         max_steps=session.config.max_agent_steps,
         checkpoint_policy=CheckpointPolicy(session.config.checkpoint_policy),
         error_policy=ToolErrorPolicy(session.config.tool_error_policy),
         transcript=transcript,
+        tool_lock=session.document_lock,
     )
 
 
@@ -160,6 +161,10 @@ def _doc_summary(session: WorkspaceSession) -> dict | None:
         "thread_count": model.thread_count,
         "revision_count": model.revision_count,
         "unsaved_changes": session.unsaved_changes,
+        "restored_from_snapshot": (
+            {"saved_at": session.restored_snapshot_saved_at}
+            if session.restored_snapshot_saved_at else None
+        ),
     }
 
 
@@ -208,6 +213,7 @@ def _comments(session: WorkspaceSession) -> list[dict]:
                         "comment_id": c.comment_id,
                         "author": c.author,
                         "text": c.text,
+                        "segments": _comment_segments(c),
                         "is_reply": c.is_reply,
                     }
                     for c in thread.all_comments
@@ -219,18 +225,23 @@ def _comments(session: WorkspaceSession) -> list[dict]:
     return [row for _key, row in rows]
 
 
-def _block_for_para_id(session: WorkspaceSession, para_id: str) -> dict | None:
-    """Re-render the block whose primary ``para_id`` matches (paragraph or table row)."""
-    model = session.document
-    if model is None:
-        return None
-    for block in render_document(model):
-        if block.para_id == para_id:
-            return block.to_dict()
-        if block.cells:
-            for cell in block.cells:
-                if cell["para_id"] == para_id:
-                    return block.to_dict()
+def _comment_segments(comment) -> list[dict] | None:
+    """Formatted pieces of a comment for the comment list (M3), or None for plain text.
+
+    Segments read from the file are used only while they still spell the
+    comment's text.
+    """
+    for segments in (comment.text_segments, comment.display_segments):
+        if segments and "".join(s["text"] for s in segments) == comment.text:
+            return [
+                {
+                    "text": s["text"],
+                    "bold": bool(s.get("bold")),
+                    "italic": bool(s.get("italic")),
+                    "highlight": bool(s.get("highlight")),
+                }
+                for s in segments
+            ]
     return None
 
 
@@ -448,45 +459,93 @@ async def close_document(workspace_id: str, body: DocumentCloseRequest):
 async def get_document(workspace_id: str):
     session = _session(workspace_id)
     _require_document(session)
+    return await asyncio.to_thread(_document_snapshot, session)
+
+
+def _document_snapshot(session: WorkspaceSession) -> dict:
+    with session.document_lock:
+        return {
+            "document": _doc_summary(session),
+            "blocks": _blocks(session),
+            "comments": _comments(session),
+        }
+
+
+DOCX_MEDIA_TYPE = "application/vnd.openxmlformats-officedocument.wordprocessingml.document"
+
+
+@router.get("/{workspace_id}/document/preview")
+async def get_document_preview(workspace_id: str):
+    """The preview copy rendered by the workspace pane (Stage 3 M3).
+
+    ``X-Stet-Change-Authors`` (JSON list) resolves the author numbers in the
+    change markers' names.
+    """
+    session = _session(workspace_id)
+    _require_document(session)
+
+    def build() -> tuple[bytes, list[dict]]:
+        with session.document_lock:
+            return preview.build_preview(session.document)
+
+    data, changes = await asyncio.to_thread(build)
+    authors = json.dumps(preview.change_authors(changes))
+    return Response(
+        content=data,
+        media_type=DOCX_MEDIA_TYPE,
+        headers={"X-Stet-Change-Authors": authors, "Cache-Control": "no-store"},
+    )
+
+
+@router.get("/page-view/available")
+async def page_view_available():
+    """Whether LibreOffice was found, so the workspace can offer the page view (M3)."""
+    return {"available": page_view.soffice_path() is not None}
+
+
+@router.post("/{workspace_id}/document/page-view")
+async def make_page_view(workspace_id: str):
+    """Make an exact-pages PDF of the open document with LibreOffice (M3)."""
+    session = _session(workspace_id)
+    _require_document(session)
+
+    def build() -> Path:
+        with session.document_lock:
+            data = preview.serialize_to_bytes(session.document)
+        return page_view.make_pdf(data)
+
+    try:
+        pdf = await asyncio.to_thread(build)
+    except page_view.PageViewError as e:
+        raise HTTPException(status_code=e.status, detail=e.message)
+    return {"path": str(pdf), "url": f"/api/workspace/page-view/{pdf.name}"}
+
+
+@router.get("/page-view/{name}")
+async def get_page_view(name: str):
+    pdf = page_view.output_dir() / name
+    if not _PAGE_VIEW_NAME.fullmatch(name) or not page_view.is_page_view_pdf(pdf):
+        raise HTTPException(status_code=404, detail="Page view not found")
+    return FileResponse(pdf, media_type="application/pdf", headers={"Cache-Control": "no-store"})
+
+
+_PAGE_VIEW_NAME = re.compile(r"page-view-[0-9a-f]{12}\.pdf")
+
+
+@router.post("/{workspace_id}/document/revert")
+async def document_revert(workspace_id: str):
+    """Discard unsaved edits and reload the saved file from disk (M9c).
+
+    Clears the working snapshot so the restored document matches the file on
+    disk exactly — the in-app counterpart to deleting ``.stet/working``.
+    """
+    session = _session(workspace_id)
+    _require_document(session)
+    session.revert_document()
     return {
         "document": _doc_summary(session),
         "blocks": _blocks(session),
         "comments": _comments(session),
-    }
-
-
-@router.patch("/{workspace_id}/document/paragraph/{para_id}")
-async def edit_document_paragraph(
-    workspace_id: str, para_id: str, body: ParagraphEditRequest
-):
-    """Apply a manual paragraph edit with a pre-edit checkpoint (M6b)."""
-    session = _session(workspace_id)
-    _require_document(session)
-    if session.document.get_paragraph(para_id) is None:
-        raise HTTPException(status_code=404, detail=f"Paragraph not found: {para_id}")
-
-    session.checkpoint_store.save(
-        session.document, label=f"before manual edit {para_id}"
-    )
-    tools.edit_paragraph(
-        session.document,
-        para_id,
-        body.new_text,
-        track_changes=body.track_changes,
-        author=body.author,
-    )
-    session.touch()
-    session.persist()
-    session.persist_working_model()  # M9d: manual edits are durable too
-
-    block = _block_for_para_id(session, para_id)
-    if block is None:
-        raise HTTPException(status_code=500, detail="Edited paragraph could not be rendered")
-
-    return {
-        "document": _doc_summary(session),
-        "block": block,
-        "unsaved_changes": session.unsaved_changes,
     }
 
 
@@ -520,11 +579,14 @@ async def save_document(workspace_id: str, body: SaveRequest):
     # redundant. A save-a-copy leaves the original's snapshot intact.
     if session.document_path == original_rel:
         session.clear_working_model(original_rel)
-    return {
+    response = {
         "path": result["path"],
         "document": _doc_summary(session),
         "unsaved_changes": session.unsaved_changes,
     }
+    if result.get("degraded_citations"):
+        response["degraded_citations"] = result["degraded_citations"]
+    return response
 
 
 # --------------------------------------------------------------------------- #
@@ -577,8 +639,13 @@ async def agent_run(workspace_id: str, body: AgentRunRequest):
             "message": body.message,
         },
     )
-    loop = _build_loop(session, body.provider, body.model, body.api_key, body.ollama_url,
-                       transcript=transcript)
+    session.run_llm_settings = {
+        "provider": body.provider,
+        "model": body.model,
+        "api_key": body.api_key,
+        "ollama_url": body.ollama_url,
+    }
+    loop = _build_loop(session, **session.run_llm_settings, transcript=transcript)
     try:
         result = await _run_agent_loop(
             session,
@@ -605,16 +672,19 @@ async def agent_confirm(workspace_id: str, body: ConfirmRequest):
     pending = session.pending_confirmation
     if pending is None:
         raise HTTPException(status_code=400, detail="No pending confirmation")
+    llm_settings = session.run_llm_settings or {}
     transcript = RunTranscript(
         new_transcript_path(session.stet_dir),
         meta={
             "kind_of_run": "confirm",
+            "provider": llm_settings.get("provider") or DEFAULT_PROVIDER,
+            "model": llm_settings.get("model"),
             "document": session.document_path,
             "confirmed": body.confirmed,
             "pending_tool": pending.tool_name,
         },
     )
-    loop = _build_loop(session, transcript=transcript)
+    loop = _build_loop(session, **llm_settings, transcript=transcript)
     history = [Message.system(loop.system_prompt), *session.conversation]
     try:
         result = await _run_agent_loop(
@@ -650,6 +720,11 @@ async def agent_cancel(workspace_id: str):
     return {"cancelled": True}
 
 
+def _is_mutating(tool_name: str) -> bool:
+    spec = TOOLS.get(tool_name)
+    return bool(spec and spec.mutating)
+
+
 @router.get("/{workspace_id}/agent/progress")
 async def agent_progress(workspace_id: str):
     """Live snapshot of the in-flight agent turn (M9c-prep).
@@ -662,6 +737,7 @@ async def agent_progress(workspace_id: str):
     return {
         "running": session.run_in_progress,
         "step_count": len(steps),
+        "doc_revision": sum(1 for s in steps if s.error is None and _is_mutating(s.tool_name)),
         "steps": [
             {"tool": s.tool_name, "ok": s.error is None}
             for s in steps

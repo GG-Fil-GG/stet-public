@@ -9,6 +9,7 @@ import logging
 import re
 import shutil
 import zipfile
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Dict, Optional
 
@@ -16,13 +17,35 @@ import html
 
 logger = logging.getLogger(__name__)
 
+_source_xml_cache: dict = {}
+
+
+def _read_source_document_xml(source_path: Path) -> str:
+    """Return the source's ``word/document.xml``, cached by path + mtime + size."""
+    stat = source_path.stat()
+    key = (str(source_path.resolve()), stat.st_mtime_ns, stat.st_size)
+    cached = _source_xml_cache.get("entry")
+    if cached and cached[0] == key:
+        return cached[1]
+    with zipfile.ZipFile(source_path, "r") as zin:
+        xml = normalize_run_breaks(zin.read("word/document.xml").decode("utf-8"))
+    _source_xml_cache["entry"] = (key, xml)
+    return xml
+
 from .model import DocumentModel
 from .paragraph import Paragraph, RunFormatting
-from .serializer_common import _sanitize_for_xml
+from .serializer_common import (
+    _sanitize_for_xml,
+    denormalize_run_breaks,
+    element_end,
+    find_paragraph,
+    normalize_run_breaks,
+)
 from .serializer_comments import SerializerCommentsMixin
 from .serializer_field_codes import SerializerFieldCodesMixin
 from .serializer_formatting import SerializerFormattingMixin
 from .serializer_revisions import SerializerRevisionsMixin
+from .tracked_changes import change_filter, resolve_paragraph_xml
 
 class DocumentSerializer(
     SerializerFieldCodesMixin,
@@ -67,6 +90,9 @@ class DocumentSerializer(
         self._removed_comment_ids: set = set()
         self._removed_para_ids: set = set()
         self._removed_durable_ids: set = set()
+        # Citations the M9e safety net kept as static text, recorded per
+        # serialize/probe (H3): [{"para_id", "placeholder", "display_text"}].
+        self.degraded_fields: list = []
     
     def serialize(
         self,
@@ -95,6 +121,7 @@ class DocumentSerializer(
         """
         # Store formatting info for use by _apply_diff_to_paragraph
         self._formatting_info = formatting_info or {}
+        self.degraded_fields = []
         if preserve_original and not model.source_path:
             raise ValueError("Cannot preserve original: model has no source_path")
         
@@ -111,15 +138,16 @@ class DocumentSerializer(
                 # Determine which comments were removed (present in source, gone
                 # from the model) so each comment part can strip them.
                 self._compute_removed_comments(zin, model)
+                self._plan_durable_id_repairs(zin, model)
                 with zipfile.ZipFile(temp_path, 'w', zipfile.ZIP_DEFLATED) as zout:
                     # Process each item in the original archive
                     for item in zin.namelist():
                         if item == 'word/document.xml':
                             # Update document.xml with changes
-                            original_xml = zin.read(item).decode('utf-8')
-                            modified_xml = self._serialize_document_xml(
+                            original_xml = normalize_run_breaks(zin.read(item).decode('utf-8'))
+                            modified_xml = denormalize_run_breaks(self._serialize_document_xml(
                                 model, original_xml, include_track_changes
-                            )
+                            ))
                             zout.writestr(item, modified_xml.encode('utf-8'))
                             
                         elif item == 'word/comments.xml':
@@ -138,6 +166,7 @@ class DocumentSerializer(
                             # Generate commentsIds.xml (durable IDs)
                             original_xml = zin.read(item).decode('utf-8')
                             modified_xml = self._serialize_comments_ids_xml(model, original_xml)
+                            modified_xml = self._repair_durable_ids(modified_xml, 'w16cid:durableId')
                             zout.writestr(item, modified_xml.encode('utf-8'))
                             
                         elif item == 'word/commentsExtensible.xml':
@@ -146,6 +175,7 @@ class DocumentSerializer(
                             original_xml = zin.read(item).decode('utf-8')
                             comments_ids_xml = zin.read('word/commentsIds.xml').decode('utf-8') if 'word/commentsIds.xml' in zin.namelist() else ''
                             modified_xml = self._serialize_comments_extensible_xml(model, original_xml, comments_ids_xml)
+                            modified_xml = self._repair_durable_ids(modified_xml, 'w16cex:durableId')
                             zout.writestr(item, modified_xml.encode('utf-8'))
                             
                         else:
@@ -161,6 +191,49 @@ class DocumentSerializer(
                 temp_path.unlink()
             raise
     
+    def probe_field_degrades(self, model: DocumentModel, para_ids) -> list:
+        """Predict which citations a save would keep as static text (H3).
+
+        Runs the same per-paragraph restore paths a save does — the tracked diff
+        against the paragraph's source ``<w:p>`` and/or the plain-edit rebuild —
+        for each of ``para_ids`` only (no file written, model untouched), and
+        returns the M9e safety-net degrades:
+        ``[{"para_id", "placeholder", "display_text"}]``. Returns ``[]`` when the
+        model has no readable source file.
+        """
+        wanted = {
+            pid for pid in para_ids
+            if (p := model.get_paragraph(pid)) is not None and p.field_codes
+        }
+        if not wanted or model.source_path is None:
+            return []
+        try:
+            original_xml = _read_source_document_xml(Path(model.source_path))
+        except (OSError, KeyError, zipfile.BadZipFile):
+            logger.warning("Degrade probe: could not read %s", model.source_path)
+            return []
+        original_xml = self._apply_resolutions(model, original_xml)
+        self.degraded_fields = []
+        pending = list(model.revisions.get_pending_revisions())
+        revised_ids = {r.para_id for r in pending}
+        author = pending[0].author if pending else "Stet"
+        timestamp = pending[0].timestamp if pending else datetime.now(timezone.utc)
+        for para_id in wanted:
+            paragraph = model.get_paragraph(para_id)
+            if para_id in revised_ids:
+                match = find_paragraph(original_xml, para_id)
+                if match:
+                    self._revise_modified_paragraph(
+                        match.group(0), paragraph, author, timestamp, 1, model
+                    )
+            elif para_id in model._plain_edited_para_ids:
+                match = find_paragraph(original_xml, para_id)
+                if match:
+                    self._revise_modified_paragraph(
+                        match.group(0), paragraph, author, timestamp, 1, model, tracked=False
+                    )
+        return [d for d in self.degraded_fields if d["para_id"] in wanted]
+
     def _serialize_document_xml(
         self,
         model: DocumentModel,
@@ -178,114 +251,99 @@ class DocumentSerializer(
         Returns:
             Modified document.xml content
         """
-        modified_xml = original_xml
+        modified_xml = self._apply_resolutions(model, original_xml)
+        self._tracked_rebuilt = set()
         
         # Insert track changes if enabled and there are pending revisions
         if include_track_changes and model.revisions.pending_count > 0:
             modified_xml = self._serialize_revisions(model, modified_xml)
+        modified_xml = self._insert_plain_paragraphs(model, modified_xml)
         
         # Apply plain edits (paragraphs modified without track changes)
         modified_xml = self._serialize_plain_edits(model, modified_xml)
+        modified_xml = self._remove_plain_deleted_paragraphs(model, modified_xml)
         
         # Update/insert comment anchors
         modified_xml = self._serialize_comment_anchors(model, modified_xml)
         
         return modified_xml
     
+    def _insert_plain_paragraphs(self, model: DocumentModel, doc_xml: str) -> str:
+        """Write paragraphs added without track changes (H14)."""
+        wanted = {pid for pid, (tracked, _) in model._inserted_para_ids.items() if not tracked}
+        for paragraph in model.body.iter_paragraphs():
+            if paragraph.para_id not in wanted:
+                continue
+            present = self._extract_all_para_ids(doc_xml)
+            if paragraph.para_id in present:
+                continue
+            after_para_id, before_para_id = self._find_insertion_position(model, paragraph.para_id, present)
+            doc_xml, _ = self._insert_new_paragraph(
+                doc_xml, paragraph, after_para_id, before_para_id, "Stet", datetime.now(), 1, tracked=False,
+                source_para_id=model._inserted_para_ids[paragraph.para_id][1],
+            )
+        return doc_xml
+
+    def _remove_plain_deleted_paragraphs(self, model: DocumentModel, doc_xml: str) -> str:
+        """Remove paragraphs deleted without track changes (H9)."""
+        model_para_ids = {p.para_id for p in model.body.iter_paragraphs()}
+        for para_id, tracked in model._deleted_para_ids.items():
+            if tracked or para_id in model_para_ids:
+                continue
+            match = re.search(r'<w:p\s[^>]*w14:paraId="' + re.escape(para_id) + r'"', doc_xml)
+            end = element_end(doc_xml, match.start(), 'p') if match else -1
+            if end == -1:
+                logger.warning("Deleted paragraph %s not found in the source", para_id)
+                continue
+            doc_xml = doc_xml[:match.start()] + doc_xml[end:]
+        return doc_xml
+
+    def _apply_resolutions(self, model: DocumentModel, doc_xml: str) -> str:
+        """Replay this session's accept/reject of existing tracked changes on the source paragraphs (H5).
+
+        Runs before any Stet edit is diffed, so an edit's baseline is the
+        resolved paragraph.
+        """
+        for para_id, entries in model._resolved_changes.items():
+            match = find_paragraph(doc_xml, para_id)
+            if not match:
+                logger.warning("Resolved paragraph %s not found in the source", para_id)
+                continue
+            para_xml = match.group(0)
+            for action, ids in entries:
+                para_xml = resolve_paragraph_xml(para_xml, action, change_filter(change_ids=set(ids))).xml
+            doc_xml = doc_xml[:match.start()] + para_xml + doc_xml[match.end():]
+        return doc_xml
+
     def _serialize_plain_edits(self, model: DocumentModel, doc_xml: str) -> str:
         """
         Write plain (non-tracked) edits to document.xml.
         
         Processes only paragraphs explicitly edited with track_change=False
-        (tracked via model._plain_edited_para_ids). Replaces their run content
-        in-place, preserving paragraph properties and comment anchors.
+        (tracked via model._plain_edited_para_ids). Each is rewritten from the
+        same word-level diff as a tracked edit, applied untracked (H5), so its
+        properties, comment anchors, field codes and any existing tracked
+        changes survive in place. A paragraph the tracked path already rebuilt
+        is skipped: its diff covers the plain edit too.
         """
         if not model._plain_edited_para_ids:
             return doc_xml
         
         modified_xml = doc_xml
+        already_rebuilt = self._tracked_rebuilt
+        next_rev_id = self._get_max_revision_id(doc_xml) + 1
+        timestamp = datetime.now(timezone.utc)
         
         for paragraph in model.body.iter_paragraphs():
             if paragraph.para_id not in model._plain_edited_para_ids:
                 continue
-            
-            # Must handle both <w:p ...>...</w:p> and self-closing <w:p .../>
-            para_pattern = re.compile(
-                r'(<w:p\s[^>]*w14:paraId="' + paragraph.para_id + r'"[^>]*)(/>\s*|>(.*?)</w:p>)',
-                re.DOTALL
-            )
-            match = para_pattern.search(modified_xml)
-            if not match:
+            if paragraph.para_id in already_rebuilt:
                 continue
-            
-            if match.group(2).startswith('/'):
-                # Self-closing paragraph — no content to replace
-                continue
-            
-            para_content = match.group(3) or ''
-            
-            # Rebuild the paragraph body from model runs.
-            # Preserve <w:pPr> (paragraph properties) and comment anchors.
-            ppr_match = re.search(r'<w:pPr\b[^>]*>.*?</w:pPr>', para_content, re.DOTALL)
-            ppr_xml = ppr_match.group(0) if ppr_match else ''
-            
-            comment_anchors = self._extract_comment_anchor_elements(para_content)
-            
-            runs_xml = self._build_runs_xml_from_model(paragraph)
-            
-            new_content = ppr_xml + comment_anchors + runs_xml
-            new_para = match.group(1) + '>' + new_content + '</w:p>'
-            modified_xml = (
-                modified_xml[:match.start()]
-                + new_para
-                + modified_xml[match.end():]
+            modified_xml, next_rev_id = self._revise_modified_paragraph(
+                modified_xml, paragraph, "Stet", timestamp, next_rev_id, model, tracked=False
             )
         
         return modified_xml
-    
-    def _extract_comment_anchor_elements(self, para_content: str) -> str:
-        """
-        Extract comment range start/end markers and comment references
-        from paragraph XML content, preserving their order.
-        """
-        anchor_pattern = re.compile(
-            r'<w:commentRangeStart\b[^/]*/>'
-            r'|<w:commentRangeEnd\b[^/]*/>'
-            r'|<w:r\b[^>]*>\s*<w:rPr>.*?</w:rPr>\s*<w:commentReference\b[^/]*/>\s*</w:r>',
-            re.DOTALL
-        )
-        return ''.join(m.group(0) for m in anchor_pattern.finditer(para_content))
-    
-    def _build_runs_xml_from_model(self, paragraph: Paragraph) -> str:
-        """
-        Build Word XML run elements from a Paragraph's current runs.
-        
-        Generates <w:r> elements with <w:rPr> for formatting and <w:t> for
-        text content. Field codes are restored from the paragraph's field_codes
-        dict if present.
-        """
-        parts = []
-        for run in paragraph.runs:
-            if run.is_deleted():
-                continue
-            
-            text = run.text
-            if not text:
-                continue
-            
-            safe_text = _sanitize_for_xml(html.escape(text, quote=False))
-            
-            rpr = self._build_rpr_xml(run.formatting)
-            
-            preserve = ' xml:space="preserve"' if text != text.strip() else ''
-            parts.append(f'<w:r>{rpr}<w:t{preserve}>{safe_text}</w:t></w:r>')
-        
-        result = ''.join(parts)
-        
-        if paragraph.field_codes:
-            result = self._restore_field_codes(result, paragraph.field_codes)
-        
-        return result
     
     def _build_rpr_xml(self, formatting: RunFormatting) -> str:
         """Build <w:rPr> XML from a RunFormatting object. Returns empty string if no formatting."""

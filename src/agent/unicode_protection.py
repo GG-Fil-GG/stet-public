@@ -20,11 +20,18 @@ or booleans. Placeholders are alphanumeric + underscore, so they survive intact
 inside JSON tool-call arguments. Transforms operate on copies: the loop's
 persisted ``Message`` history and turn log keep real Unicode; only the payload
 sent to the provider carries placeholders.
+
+H11: some models (first seen with a local Qwen model) write a character as a
+literal JSON escape (``\\u2265``) inside an already-decoded string. ``restore``
+decodes such escapes for characters from U+00A0 upwards.
 """
 
 from __future__ import annotations
 
+import re
 from typing import Any
+
+from src.document_model.serializer_common import scrub_control_chars
 
 # Based on llm_transport.LLMTransportMixin.UNICODE_PROTECTION_MAP (no shared
 # module by design — see docstring). The card-UI entries below must stay in sync;
@@ -73,13 +80,54 @@ UNICODE_PROTECTION_MAP: dict[str, str] = {
     "\u2014": "__UNICODE_MDASH__",       # — em dash
     "\u2026": "__UNICODE_HELLIP__",      # … horizontal ellipsis
     "\u2011": "__UNICODE_NBHYPHEN__",    # ‑ non-breaking hyphen
+    # --- M9f additions (agent-only) -----------------------------------------
+    # The rest of the dash family. The M9e pilot used a figure dash U+2012 in
+    # ranges; unprotected, the model corrupted it to the control char U+0012.
+    # Protecting the whole family keeps the raw characters away from the model.
+    "\u2010": "__UNICODE_HYPHEN__",      # ‐ hyphen
+    "\u2012": "__UNICODE_FIGDASH__",     # ‒ figure dash
+    "\u2015": "__UNICODE_HBAR__",        # ― horizontal bar
+    "\u2212": "__UNICODE_MINUS__",       # − minus sign
 }
 
-# Characters added by the agent path on top of the card-UI baseline (M9d).
+# Characters added by the agent path on top of the card-UI baseline.
 M9D_AGENT_ADDITIONS = frozenset({"\u2013", "\u2014", "\u2026", "\u2011"})
+M9F_AGENT_ADDITIONS = frozenset({"\u2010", "\u2012", "\u2015", "\u2212"})
+# All agent-only additions (superset over the card-UI map); enforced by a test.
+AGENT_ONLY_ADDITIONS = M9D_AGENT_ADDITIONS | M9F_AGENT_ADDITIONS
 
 # Reverse map for restoration (placeholder → character).
 RESTORATION_MAP: dict[str, str] = {v: k for k, v in UNICODE_PROTECTION_MAP.items()}
+
+# A surrogate pair first, so its two halves decode together; otherwise one escape.
+_ESCAPE_RE = re.compile(
+    r"\\u([dD][89abAB][0-9a-fA-F]{2})\\u([dD][c-fC-F][0-9a-fA-F]{2})|\\u([0-9a-fA-F]{4})"
+)
+# Below this, escapes are left as written: ASCII and C0/C1 control characters
+# (decoding the latter would bypass the M9f control-character guard).
+_MIN_DECODED_CODE_POINT = 0xA0
+
+
+def _decode_escape(match: re.Match[str]) -> str:
+    high, low, single = match.groups()
+    if high is not None:
+        code_point = 0x10000 + ((int(high, 16) - 0xD800) << 10) + (int(low, 16) - 0xDC00)
+        return chr(code_point)
+    code_point = int(single, 16)
+    if code_point < _MIN_DECODED_CODE_POINT or 0xD800 <= code_point <= 0xDFFF:
+        return match.group(0)
+    return chr(code_point)
+
+
+def decode_unicode_escapes(text: str) -> str:
+    """Replace literal ``\\uXXXX`` escapes with the characters they encode.
+
+    Only characters from U+00A0 upwards are decoded; a surrogate pair decodes to
+    one character and a lone surrogate escape is left as written.
+    """
+    if not text or "\\u" not in text:
+        return text
+    return _ESCAPE_RE.sub(_decode_escape, text)
 
 
 def protect(text: str) -> str:
@@ -94,14 +142,20 @@ def protect(text: str) -> str:
 
 
 def restore(text: str) -> str:
-    """Restore special Unicode characters from their placeholders."""
+    """Restore special Unicode characters from their placeholders.
+
+    Also runs the M9f boundary guard: any residual C0 control character the model
+    emitted (e.g. a dash corrupted to ``U+0013``) is mapped back to its dash or
+    replaced with a space, so a stray control char never reaches the DOM.
+    Literal ``\\uXXXX`` escapes are decoded first (H11).
+    """
     if not text:
         return text
-    result = text
+    result = decode_unicode_escapes(text)
     for placeholder, char in RESTORATION_MAP.items():
         if placeholder in result:
             result = result.replace(placeholder, char)
-    return result
+    return scrub_control_chars(result)
 
 
 def protect_arguments(obj: Any) -> Any:

@@ -5,12 +5,15 @@ Loads and provides access to LLM provider/model configuration from config/llm_pr
 Single source of truth for model specs, pricing, rate limits, and feature flags.
 """
 
+import logging
 import os
 from pathlib import Path
 from typing import Dict, List, Optional, Any
 import yaml
 
 from src.paths import get_config_dir
+
+logger = logging.getLogger(__name__)
 
 
 def _get_config_path() -> Path:
@@ -194,6 +197,37 @@ def supports_vision(provider: str, model: str) -> bool:
             return defaults.get('supports_vision', False)
     
     return False
+
+
+def supports_temperature(provider: str, model: str) -> bool:
+    """Whether a custom ``temperature`` may be sent (H6).
+
+    Uses the model's ``supports_temperature`` flag. Unknown OpenAI models fall
+    back to the name rule (reasoning families ``gpt-5`` / ``gpt-6`` accept only
+    the default). Ollama always accepts it.
+    """
+    if provider == 'ollama':
+        return True
+    model_config = get_model_config(provider, model)
+    if model_config and 'supports_temperature' in model_config:
+        return bool(model_config['supports_temperature'])
+    name = (model or '').lower()
+    return 'gpt-5' not in name and 'gpt-6' not in name
+
+
+_logged_retired: set = set()
+
+
+def resolve_model(provider: str, model: Optional[str]) -> Optional[str]:
+    """Map a retired model id to its replacement; pass every other id through (H6)."""
+    provider_config = get_provider_config(provider) or {}
+    replacement = (provider_config.get('retired_models') or {}).get(model)
+    if not replacement:
+        return model
+    if model not in _logged_retired:
+        _logged_retired.add(model)
+        logger.info("Model %s is retired; using %s", model, replacement)
+    return replacement
 
 
 # =============================================================================

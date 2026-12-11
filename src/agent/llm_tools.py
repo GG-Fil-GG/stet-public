@@ -12,10 +12,12 @@ It deliberately does **not** touch ``LLMHandler`` / ``src/llm_transport.py`` (th
 card-UI suggestion/chat path, which stays the regression baseline). It reuses
 ``src/llm_config`` only for provider/model/url defaults.
 
-Providers: OpenAI (``chat.completions``) and Ollama (``POST /api/chat``). Both use
-the same tool-schema shape; the differences the client normalizes are the
-argument encoding (OpenAI = JSON string, Ollama = dict) and the tool-result
-message key (``tool_call_id`` vs ``tool_name``). Calls are synchronous.
+Providers: OpenAI (Responses API, H6: GPT-6.x allows function tools only there)
+and Ollama (``POST /api/chat``). The registry's tool schemas are translated per
+provider; the differences the client normalizes are the message shape (Responses
+input items vs chat messages), argument encoding (OpenAI = JSON string, Ollama =
+dict) and how a tool result names its call (``call_id`` vs ``tool_name``). Calls
+are synchronous.
 """
 
 from __future__ import annotations
@@ -138,7 +140,12 @@ class AgentLLMClient:
         )
 
         if self.provider == "openai":
-            self.model = model or llm_config.get_default_model("openai")
+            self.model = llm_config.resolve_model(
+                "openai", model or llm_config.get_default_model("openai")
+            )
+            # Encrypted reasoning items keyed by the first tool call they led to;
+            # replayed on later calls of this client (one agent run), never persisted.
+            self._reasoning_by_call: dict[str, list[dict[str, Any]]] = {}
             self.api_key = api_key or os.getenv("OPENAI_API_KEY")
             if not self.api_key or self.api_key == "paste-your-key-here":
                 raise ValueError(
@@ -193,67 +200,100 @@ class AgentLLMClient:
         }
 
     # ------------------------------------------------------------------ #
-    # OpenAI
+    # OpenAI (Responses API)
     # ------------------------------------------------------------------ #
+
+    def _is_reasoning_model(self) -> bool:
+        config = llm_config.get_model_config("openai", self.model) or {}
+        if "supports_reasoning_tokens" in config:
+            return bool(config["supports_reasoning_tokens"])
+        return not llm_config.supports_temperature("openai", self.model)
 
     def _call_openai(
         self, messages: list[Message], tool_payload: list[dict]
     ) -> LLMToolResponse:
+        instructions, items = self._openai_input(messages)
         params: dict[str, Any] = {
             "model": self.model,
-            "messages": [self._message_to_openai(m) for m in messages],
-            "tools": tool_payload,
+            "input": items,
+            "tools": [
+                {**schema["function"], "type": "function", "strict": False}
+                for schema in tool_payload
+            ],
             "tool_choice": "auto",
+            "store": False,
         }
-        # GPT-5 family only accepts the default temperature (mirrors llm_transport).
-        if "gpt-5" not in self.model.lower():
+        if instructions:
+            params["instructions"] = instructions
+        if self._is_reasoning_model():
+            params["include"] = ["reasoning.encrypted_content"]
+        if llm_config.supports_temperature("openai", self.model):
             params["temperature"] = self.temperature
 
-        response = self._client.chat.completions.create(**params)
-        message = response.choices[0].message
+        response = self._client.responses.create(**params)
         tool_calls: list[ToolCall] = []
-        for tc in message.tool_calls or []:
-            try:
-                args = json.loads(tc.function.arguments or "{}")
-            except (ValueError, TypeError):
-                args = {}
-            args = unicode_protection.restore_arguments(args)
-            tool_calls.append(ToolCall(id=tc.id, name=tc.function.name, arguments=args))
+        reasoning: list[dict[str, Any]] = []
+        texts: list[str] = []
+        for item in response.output or []:
+            if item.type == "reasoning":
+                reasoning.append(item.model_dump(exclude_none=True))
+            elif item.type == "function_call":
+                try:
+                    args = json.loads(item.arguments or "{}")
+                except (ValueError, TypeError):
+                    args = {}
+                if not isinstance(args, dict):
+                    args = {}
+                args = unicode_protection.restore_arguments(args)
+                tool_calls.append(ToolCall(id=item.call_id, name=item.name, arguments=args))
+            elif item.type == "message":
+                texts.extend(
+                    part.text for part in item.content or [] if getattr(part, "type", "") == "output_text"
+                )
+        if tool_calls and reasoning:
+            self._reasoning_by_call[tool_calls[0].id] = reasoning
         return LLMToolResponse(
-            text=unicode_protection.restore(message.content or ""),
+            text=unicode_protection.restore("".join(texts)),
             tool_calls=tool_calls,
         )
 
-    @staticmethod
-    def _message_to_openai(message: Message) -> dict[str, Any]:
-        if message.role == "assistant" and message.tool_calls:
-            return {
-                "role": "assistant",
-                "content": unicode_protection.protect(message.content) or None,
-                "tool_calls": [
+    def _openai_input(self, messages: list[Message]) -> tuple[str, list[dict[str, Any]]]:
+        """``(instructions, input items)`` for the Responses API.
+
+        System messages become ``instructions``; an assistant turn with tool
+        calls becomes its reasoning items (if this client produced them), its
+        text, then one ``function_call`` item per call; a tool result becomes a
+        ``function_call_output``.
+        """
+        instructions: list[str] = []
+        items: list[dict[str, Any]] = []
+        for message in messages:
+            if message.role == "system":
+                instructions.append(unicode_protection.protect(message.content))
+            elif message.role == "tool":
+                items.append({
+                    "type": "function_call_output",
+                    "call_id": message.tool_call_id,
+                    "output": unicode_protection.protect(message.content),
+                })
+            elif message.role == "assistant" and message.tool_calls:
+                items.extend(self._reasoning_by_call.get(message.tool_calls[0].id, []))
+                if message.content:
+                    items.append({"role": "assistant", "content": unicode_protection.protect(message.content)})
+                items.extend(
                     {
-                        "id": tc.id,
-                        "type": "function",
-                        "function": {
-                            "name": tc.name,
-                            "arguments": json.dumps(
-                                unicode_protection.protect_arguments(tc.arguments)
-                            ),
-                        },
+                        "type": "function_call",
+                        "call_id": tc.id,
+                        "name": tc.name,
+                        "arguments": json.dumps(
+                            unicode_protection.protect_arguments(tc.arguments), ensure_ascii=False
+                        ),
                     }
                     for tc in message.tool_calls
-                ],
-            }
-        if message.role == "tool":
-            return {
-                "role": "tool",
-                "tool_call_id": message.tool_call_id,
-                "content": unicode_protection.protect(message.content),
-            }
-        return {
-            "role": message.role,
-            "content": unicode_protection.protect(message.content),
-        }
+                )
+            else:
+                items.append({"role": message.role, "content": unicode_protection.protect(message.content)})
+        return "\n\n".join(instructions), items
 
     # ------------------------------------------------------------------ #
     # Ollama

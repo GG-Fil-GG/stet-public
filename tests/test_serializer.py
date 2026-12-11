@@ -5,6 +5,7 @@ Tests round-trip serialization, comment XML generation, and track changes.
 """
 
 import os
+import re
 import shutil
 import tempfile
 import zipfile
@@ -31,9 +32,9 @@ from src.document_model import (
     EditType,
     parse_docx,
     generate_valid_para_id,
-    generate_hex_id,
 )
 from src.document_model.paragraph import RevisionType
+from src.document_model.utils import generate_text_id
 from tests.test_support import SYNTHETIC_TEST_DATA_DIR
 
 
@@ -246,6 +247,63 @@ class TestAnchorSerialization:
         
         assert serializer._anchor_exists(doc_xml, "1") is True
         assert serializer._anchor_exists(doc_xml, "2") is False
+
+    def test_anchor_exists_ignores_revision_and_bookmark_ids(self):
+        serializer = DocumentSerializer()
+        doc_xml = (
+            '<w:p><w:del w:id="131" w:author="A"><w:r><w:delText>x</w:delText></w:r></w:del>'
+            '<w:bookmarkStart w:id="7" w:name="b"/></w:p>'
+        )
+        assert serializer._anchor_exists(doc_xml, "131") is False
+        assert serializer._anchor_exists(doc_xml, "7") is False
+
+    @staticmethod
+    def _reply_model(root_id, reply_ids, root_anchor=True):
+        from types import SimpleNamespace as NS
+
+        root = NS(comment_id=root_id, anchor=object() if root_anchor else None)
+        thread = NS(root=root, replies=[NS(comment_id=r) for r in reply_ids])
+        return NS(comments=NS(threads={root_id: thread}))
+
+    _ROOT_DOC = (
+        '<w:p><w:del w:id="131" w:author="A"><w:r><w:delText>gone</w:delText></w:r></w:del>'
+        '<w:commentRangeStart w:id="96"/><w:r><w:t>text</w:t></w:r>'
+        '<w:commentRangeEnd w:id="96"/><w:r><w:commentReference w:id="96"/></w:r></w:p>'
+    )
+
+    def test_reply_colliding_with_revision_id_gets_anchored(self):
+        """H4: replies 131 (== a w:del id) and 660 both get full markers after the root's."""
+        serializer = DocumentSerializer()
+        serializer._removed_comment_ids = set()
+        out = serializer._serialize_comment_anchors(self._reply_model("96", ["131", "660"]), self._ROOT_DOC)
+        for cid in ("131", "660"):
+            assert f'<w:commentRangeStart w:id="{cid}"/>' in out
+            assert f'<w:commentRangeEnd w:id="{cid}"/>' in out
+            assert f'<w:commentReference w:id="{cid}"/>' in out
+        assert out.index('w:commentRangeStart w:id="96"') < out.index('w:commentRangeStart w:id="131"')
+        assert out.index('w:commentRangeStart w:id="131"') < out.index('w:commentRangeStart w:id="660"')
+        assert out.index('w:commentReference w:id="96"') < out.index('w:commentReference w:id="131"')
+
+    def test_reply_falls_back_to_root_when_previous_reply_is_partial(self):
+        serializer = DocumentSerializer()
+        serializer._removed_comment_ids = set()
+        doc = self._ROOT_DOC.replace(
+            '<w:commentRangeEnd w:id="96"/>', '<w:commentRangeEnd w:id="96"/><w:commentRangeEnd w:id="50"/>'
+        )
+        out = serializer._serialize_comment_anchors(self._reply_model("96", ["50", "660"]), doc)
+        assert '<w:commentRangeStart w:id="660"/>' in out
+        assert '<w:commentReference w:id="660"/>' in out
+
+    def test_reply_without_root_markers_logs_warning(self, caplog):
+        serializer = DocumentSerializer()
+        serializer._removed_comment_ids = set()
+        doc = '<w:p><w:r><w:t>text</w:t></w:r></w:p>'
+        with caplog.at_level("WARNING"):
+            out = serializer._serialize_comment_anchors(
+                self._reply_model("96", ["131"], root_anchor=False), doc
+            )
+        assert "131" not in out
+        assert any("root comment 96 has no markers" in r.getMessage() for r in caplog.records)
 
 
 class TestRoundTrip:
@@ -649,7 +707,7 @@ class TestStructuralChanges:
         # Add a new paragraph
         new_para_id = generate_valid_para_id(existing_ids)
         existing_text_ids = set()
-        new_text_id = generate_hex_id(existing_text_ids)
+        new_text_id = generate_text_id(existing_text_ids)
         
         # Get the first paragraph's ID to insert after
         first_para = next(model.body.iter_paragraphs())
@@ -730,6 +788,12 @@ def _create_minimal_docx(path, document_xml=None):
         zf.writestr('word/comments.xml', comments_xml)
 
 
+def _visible_para_text(doc_xml, para_id):
+    """A paragraph's visible text (its runs may be split anywhere)."""
+    para = re.search(r'<w:p [^>]*w14:paraId="%s".*?</w:p>' % para_id, doc_xml, re.S).group(0)
+    return ''.join(re.findall(r'<w:t(?:\s[^>]*)?>([^<]*)</w:t>', para))
+
+
 class TestPlainEdits:
     """Tests for plain (non-tracked) edit serialization."""
 
@@ -760,7 +824,7 @@ class TestPlainEdits:
         with zipfile.ZipFile(output, 'r') as zf:
             doc_xml = zf.read('word/document.xml').decode('utf-8')
 
-        assert 'Hello world MODIFIED' in doc_xml
+        assert _visible_para_text(doc_xml, "00000001") == 'Hello world MODIFIED'
         assert '<w:ins ' not in doc_xml
         assert '<w:del ' not in doc_xml
 
@@ -936,8 +1000,7 @@ class TestPlainEdits:
         with zipfile.ZipFile(output, 'r') as zf:
             doc_xml = zf.read('word/document.xml').decode('utf-8')
 
-        assert 'Goodbye world' in doc_xml
-        assert 'Hello world' not in doc_xml
+        assert _visible_para_text(doc_xml, "00000001") == 'Goodbye world'
         assert '<w:ins ' not in doc_xml
         assert '<w:del ' not in doc_xml
 

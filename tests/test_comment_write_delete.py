@@ -103,11 +103,14 @@ class TestAddCommentFieldCodeParagraph:
         assert _reparsed_segment(reparsed, result["comment_id"]) == intended
 
     def test_field_code_spanning_range(self, temp_dir):
-        # Span across the body that includes the citation marker.
+        # Span across the body that includes the citation marker; positions count in the
+        # text the tools return, with the [CITATION_n] placeholder (H17).
         model = _model()
-        raw = model.get_paragraph(FIELD_CODE_PARA).raw_text
-        start, end = 12, 245
-        intended = raw[start:end]
+        para = model.get_paragraph(FIELD_CODE_PARA)
+        plain = para.plain_text
+        start, end = 12, plain.index("]", plain.index("[CITATION_")) + 2
+        intended = para.get_display_text(plain[start:end])
+        assert intended.endswith("[1],")
         result = tools.add_comment(model, FIELD_CODE_PARA, start, end, "Citation span.")
 
         reparsed, _ = _export_reparse(model, temp_dir)

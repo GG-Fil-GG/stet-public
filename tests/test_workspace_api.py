@@ -123,77 +123,68 @@ class TestDocumentView:
 
 
 # --------------------------------------------------------------------------- #
-# Manual paragraph edit (M6b)
+# Hand-editing retired (Stage 3 M3); revert after an agent edit
 # --------------------------------------------------------------------------- #
 
-class TestParagraphEdit:
-    def test_patch_edits_paragraph(self, client, workspace_dir):
+def _agent_edit(client, ws_id, monkeypatch, para_id, text, track_changes=True):
+    _script(monkeypatch, [
+        _resp("", _call("edit_paragraph", para_id=para_id, new_text=text, track_changes=track_changes)),
+        _resp("Done."),
+    ])
+    run = client.post(f"/api/workspace/{ws_id}/agent/run", json={"message": "edit", "provider": "ollama"})
+    assert run.status_code == 200
+    return run
+
+
+class TestParagraphEditRetired:
+    def test_manual_paragraph_route_is_gone(self, client, workspace_dir):
         ws_id = _open_ws(client, workspace_dir)
         para_id = _first_para_id(client, ws_id)
-        doc_path = workspace_dir / "doc.docx"
-        mtime_before = doc_path.stat().st_mtime
-
         res = client.patch(
             f"/api/workspace/{ws_id}/document/paragraph/{para_id}",
             json={"new_text": "MANUAL PATCH EDIT"},
         )
+        assert res.status_code in (404, 405)
+        doc = client.get(f"/api/workspace/{ws_id}/document").json()
+        assert doc["document"]["unsaved_changes"] is False
+
+    def test_workspace_page_has_no_editor(self, client):
+        html = client.get("/workspace").text
+        assert "doc_editor.js" not in html
+        assert "/static/js/preview.js" in html
+        assert client.get("/static/js/doc_editor.js").status_code == 404
+
+    def test_revert_discards_unsaved_edits(self, client, workspace_dir, monkeypatch):
+        # M9c: the "Discard unsaved" control reloads the saved file from disk.
+        ws_id = _open_ws(client, workspace_dir)
+        para_id = _first_para_id(client, ws_id)
+        orig = next(
+            b["text"] for b in client.get(f"/api/workspace/{ws_id}/document").json()["blocks"]
+            if b["para_id"] == para_id
+        )
+        _agent_edit(client, ws_id, monkeypatch, para_id, "EDIT TO BE DISCARDED")
+        assert client.get(f"/api/workspace/{ws_id}/document").json()["document"]["unsaved_changes"] is True
+
+        res = client.post(f"/api/workspace/{ws_id}/document/revert")
         assert res.status_code == 200
         data = res.json()
-        assert data["unsaved_changes"] is True
-        assert data["block"]["para_id"] == para_id
-        assert "MANUAL PATCH EDIT" in data["block"]["text"]
+        assert data["document"]["unsaved_changes"] is False
+        assert data["document"]["revision_count"] == 0
+        block = next(b for b in data["blocks"] if b["para_id"] == para_id)
+        assert "EDIT TO BE DISCARDED" not in block["text"]
+        assert block["text"] == orig
 
-        checkpoints = client.get(f"/api/workspace/{ws_id}/checkpoints").json()["checkpoints"]
-        assert len(checkpoints) == 1
-        assert "manual edit" in checkpoints[0]["label"]
+    def test_revert_without_document_400(self, client, workspace_dir):
+        ws_id = _open_ws(client, workspace_dir, with_doc=False)
+        res = client.post(f"/api/workspace/{ws_id}/document/revert")
+        assert res.status_code == 400
 
-        assert doc_path.stat().st_mtime == mtime_before
-
-    def test_patch_unknown_para_404(self, client, workspace_dir):
-        ws_id = _open_ws(client, workspace_dir)
-        res = client.patch(
-            f"/api/workspace/{ws_id}/document/paragraph/NOPE1234",
-            json={"new_text": "x"},
-        )
-        assert res.status_code == 404
-
-    def test_patch_then_restore(self, client, workspace_dir):
+    def test_tracked_agent_edit_in_block_html(self, client, workspace_dir, monkeypatch):
         ws_id = _open_ws(client, workspace_dir)
         para_id = _first_para_id(client, ws_id)
-        before = client.get(f"/api/workspace/{ws_id}/document").json()
-        orig_text = next(b["text"] for b in before["blocks"] if b["para_id"] == para_id)
-
-        client.patch(
-            f"/api/workspace/{ws_id}/document/paragraph/{para_id}",
-            json={"new_text": "UNDO ME PLEASE"},
-        )
-        after = client.get(f"/api/workspace/{ws_id}/document").json()
-        assert any("UNDO ME PLEASE" in b["text"] for b in after["blocks"])
-
-        cp_id = client.get(f"/api/workspace/{ws_id}/checkpoints").json()["checkpoints"][0][
-            "checkpoint_id"
-        ]
-        client.post(
-            f"/api/workspace/{ws_id}/checkpoint/restore", json={"checkpoint_id": cp_id}
-        )
-
-        restored = client.get(f"/api/workspace/{ws_id}/document").json()
-        block = next(b for b in restored["blocks"] if b["para_id"] == para_id)
-        assert block["text"] == orig_text
-
-    def test_patch_track_changes_in_block_html(self, client, workspace_dir):
-        ws_id = _open_ws(client, workspace_dir)
-        para_id = _first_para_id(client, ws_id)
-        before = client.get(f"/api/workspace/{ws_id}/document").json()
-        orig_text = next(b["text"] for b in before["blocks"] if b["para_id"] == para_id)
-
-        res = client.patch(
-            f"/api/workspace/{ws_id}/document/paragraph/{para_id}",
-            json={"new_text": "CHANGED TEXT FOR TC"},
-        )
-        assert res.status_code == 200
-        html = res.json()["block"]["html"]
-        assert orig_text != "CHANGED TEXT FOR TC"
+        _agent_edit(client, ws_id, monkeypatch, para_id, "CHANGED TEXT FOR TC")
+        blocks = client.get(f"/api/workspace/{ws_id}/document").json()["blocks"]
+        html = next(b["html"] for b in blocks if b["para_id"] == para_id)
         assert 'class="diff-insert"' in html or 'class="diff-delete"' in html
 
 
@@ -233,7 +224,7 @@ class TestConfig:
 
 
 class TestWorkingModelDurability:
-    """M9d: agent/manual edits survive a re-parse (fresh session) and are cleared on save."""
+    """M9d: agent edits survive a re-parse (fresh session) and are cleared on save."""
 
     def test_agent_edits_survive_reopen(self, client, workspace_dir, monkeypatch):
         ws_id = _open_ws(client, workspace_dir)
@@ -275,12 +266,10 @@ class TestWorkingModelDurability:
         doc = client.get(f"/api/workspace/{ws_id2}/document").json()
         assert doc["document"]["unsaved_changes"] is False
 
-    def test_same_path_reopen_with_unsaved_is_guarded(self, client, workspace_dir):
+    def test_same_path_reopen_with_unsaved_is_guarded(self, client, workspace_dir, monkeypatch):
         ws_id = _open_ws(client, workspace_dir)
         para_id = _first_para_id(client, ws_id)
-        edit = client.patch(f"/api/workspace/{ws_id}/document/paragraph/{para_id}",
-                            json={"new_text": "Manual edit."})
-        assert edit.status_code == 200
+        edit = _agent_edit(client, ws_id, monkeypatch, para_id, "Agent edit.")
         assert edit.json()["unsaved_changes"] is True
 
         # Re-opening the same document without force must be refused (409)...
@@ -357,6 +346,36 @@ class TestOverwriteConfirmation:
         confirm = client.post(f"/api/workspace/{ws_id}/agent/confirm", json={"confirmed": True})
         assert confirm.status_code == 200
         assert confirm.json()["status"] == "completed"
+
+    def test_confirm_resumes_with_the_runs_model_and_key(self, client, workspace_dir, monkeypatch):
+        import json
+
+        ws_id = _open_ws(client, workspace_dir)
+        _script(monkeypatch, [
+            _resp("", _call("export_document", path="doc.docx")),
+            _resp("Saved."),
+        ])
+        built = []
+        original_init = AgentLLMClient.__init__
+
+        def recording_init(self, *args, **kwargs):
+            original_init(self, *args, **kwargs)
+            built.append((self.provider, self.model, self.api_key))
+
+        monkeypatch.setattr(AgentLLMClient, "__init__", recording_init)
+        settings = {"provider": "openai", "model": "gpt-6.1-terra", "api_key": "sk-run-key-H7"}
+        client.post(f"/api/workspace/{ws_id}/agent/run", json={"message": "save it", **settings})
+        confirm = client.post(f"/api/workspace/{ws_id}/agent/confirm", json={"confirmed": True})
+
+        assert confirm.json()["status"] == "completed"
+        assert built == [("openai", "gpt-6.1-terra", "sk-run-key-H7")] * 2
+        transcripts = sorted((workspace_dir / ".stet").rglob("*.jsonl"))
+        starts = [json.loads(t.read_text(encoding="utf-8").splitlines()[0]) for t in transcripts]
+        confirm_start = next(s for s in starts if s.get("kind_of_run") == "confirm")
+        assert (confirm_start["provider"], confirm_start["model"]) == ("openai", "gpt-6.1-terra")
+        stet_text = "".join(p.read_text(encoding="utf-8", errors="ignore")
+                            for p in (workspace_dir / ".stet").rglob("*") if p.is_file())
+        assert "sk-run-key-H7" not in stet_text
 
     def test_decline(self, client, workspace_dir, monkeypatch):
         ws_id = _open_ws(client, workspace_dir)

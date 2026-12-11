@@ -14,7 +14,73 @@ from .paragraph import Paragraph, RevisionType
 from .revisions import Revision
 from .utils import generate_hex_id
 
-from .serializer_common import _sanitize_for_xml
+from .serializer_common import (
+    DEL_BLOCK_RE,
+    MOVE_BLOCK_RE,
+    PLACEHOLDER_RE,
+    _sanitize_for_xml,
+    element_end,
+    find_paragraph,
+    first_element,
+    is_text_box_marker,
+    strip_text_boxes,
+)
+
+
+class _EmitContext:
+    """Revision ids and attribution shared while one paragraph is rebuilt (H5)."""
+
+    def __init__(self, safe_author: str, timestamp_str: str, next_rev_id: int):
+        self.safe_author = safe_author
+        self.timestamp_str = timestamp_str
+        self.next_rev_id = next_rev_id
+        self.used_ins_keys: Set[int] = set()
+        # Original offsets where zero-width elements go back (wrappers close there)
+        self.cuts: Set[int] = set()
+
+    def take_id(self) -> int:
+        rev_id = self.next_rev_id
+        self.next_rev_id += 1
+        return rev_id
+
+    def existing_ins_open(self, ins_open: str, ins_key: Optional[int]) -> str:
+        """The existing insertion's open tag: verbatim on first use, then with a fresh id."""
+        if ins_key is not None and ins_key not in self.used_ins_keys:
+            self.used_ins_keys.add(ins_key)
+            return ins_open
+        return re.sub(r'w:id="[^"]*"', f'w:id="{self.take_id()}"', ins_open, count=1)
+
+
+# The paragraph mark's run properties inside a pPr (<w:rPr …>…</w:rPr> or <w:rPr/>)
+_MARK_RPR_RE = re.compile(r'<w:rPr\b[^>]*/>|<w:rPr\b[^>]*>.*?</w:rPr>', re.DOTALL)
+
+
+def _with_mark(ppr: str, mark: str) -> str:
+    """``ppr`` (possibly empty) with ``mark`` added to the paragraph mark's run properties (H14)."""
+    if not ppr or re.fullmatch(r'<w:pPr\s*/>', ppr):
+        return f'<w:pPr><w:rPr>{mark}</w:rPr></w:pPr>'
+    rpr = _MARK_RPR_RE.search(ppr)
+    if rpr is None:
+        cut = re.search(r'<w:sectPr\b|<w:pPrChange\b|</w:pPr>', ppr).start()
+        return f'{ppr[:cut]}<w:rPr>{mark}</w:rPr>{ppr[cut:]}'
+    text = rpr.group(0)
+    if text.endswith('/>'):
+        new = f'{text[:-2].rstrip()}>{mark}</w:rPr>'
+    else:
+        ins = re.match(r'(<w:rPr\b[^>]*>)(<w:ins\b[^>]*/>)?', text)
+        new = text[:ins.end()] + mark + text[ins.end():]
+    return ppr[:rpr.start()] + new + ppr[rpr.end():]
+
+
+def _clean_ppr(ppr: str) -> str:
+    """A copy of ``ppr`` for a new paragraph: no section break, revision records or paragraph-mark revisions."""
+    ppr = re.sub(r'<w:sectPr\b.*?</w:sectPr>|<w:sectPr\b[^>]*/>', '', ppr, flags=re.DOTALL)
+    ppr = re.sub(r'<w:pPrChange\b.*?</w:pPrChange>', '', ppr, flags=re.DOTALL)
+    ppr = re.sub(r'<w:rPrChange\b.*?</w:rPrChange>', '', ppr, flags=re.DOTALL)
+    ppr = re.sub(r'<w:(?:ins|del|moveFrom|moveTo)\b[^>]*/>', '', ppr)
+    ppr = re.sub(r'<w:rPr\b[^>]*>\s*</w:rPr>|<w:rPr\b[^>]*/>', '', ppr)
+    return '' if re.fullmatch(r'<w:pPr\b[^>]*>\s*</w:pPr>|<w:pPr\b[^>]*/>', ppr) else ppr
+
 
 class SerializerRevisionsMixin:
     """Mixin providing serializer methods."""
@@ -42,11 +108,13 @@ class SerializerRevisionsMixin:
         from src.diff_utils import compute_diff, DiffOperation
         
         modified_xml = doc_xml
+        self._tracked_rebuilt: Set[str] = set()
         
         # Get revision metadata from first revision (author, timestamp)
         first_revision = next(iter(model.revisions.get_pending_revisions()), None)
         author = first_revision.author if first_revision else "Stet"
         timestamp = first_revision.timestamp if first_revision else datetime.now(timezone.utc)
+        para_timestamps = self._latest_revision_timestamps(model)
         
         # Track the next revision ID to use
         next_rev_id = self._get_max_revision_id(doc_xml) + 1
@@ -59,29 +127,37 @@ class SerializerRevisionsMixin:
         original_para_ids = self._extract_all_para_ids(doc_xml)
         model_para_ids = set(p.para_id for p in model.body.iter_paragraphs())
         
-        # Identify new paragraphs (in model but not in original)
-        new_para_ids = model_para_ids - original_para_ids
+        # Identify new paragraphs (in model but not in original). Untracked ones
+        # are written by _insert_plain_paragraphs (H14).
+        pending_para_ids = {r.para_id for r in model.revisions.get_pending_revisions()}
+        new_para_ids = (model_para_ids - original_para_ids) & pending_para_ids
         
-        # Identify deleted paragraphs (in original but not in model)
-        deleted_para_ids = original_para_ids - model_para_ids
+        # Deleted paragraphs: only those removed by a tracked paragraph deletion.
+        # The set difference alone would also catch paragraphs the model never
+        # held (later paragraphs of a table cell, text-box content) (H9).
+        deleted_para_ids = self._tracked_deleted_para_ids(model, original_para_ids, model_para_ids)
         
         # Process deleted paragraphs first (mark with <w:del>)
         for para_id in deleted_para_ids:
             modified_xml, next_rev_id = self._mark_paragraph_as_deleted(
-                modified_xml, para_id, author, timestamp, next_rev_id
+                modified_xml, para_id, author, para_timestamps.get(para_id, timestamp), next_rev_id
             )
         
         # Process new paragraphs (insert with <w:ins>)
-        # Process in model order to maintain correct positioning
+        # Process in model order, each placed after the ones already written (H14)
+        placed_para_ids = set(original_para_ids)
         for paragraph in model.body.iter_paragraphs():
             if paragraph.para_id in new_para_ids:
                 # Find where to insert this paragraph
                 after_para_id, before_para_id = self._find_insertion_position(
-                    model, paragraph.para_id, original_para_ids
+                    model, paragraph.para_id, placed_para_ids
                 )
                 modified_xml, next_rev_id = self._insert_new_paragraph(
-                    modified_xml, paragraph, after_para_id, before_para_id, author, timestamp, next_rev_id
+                    modified_xml, paragraph, after_para_id, before_para_id, author,
+                    para_timestamps.get(paragraph.para_id, timestamp), next_rev_id,
+                    source_para_id=model._inserted_para_ids.get(paragraph.para_id, (None, None))[1],
                 )
+                placed_para_ids.add(paragraph.para_id)
         
         # =================================================================
         # CONTENT CHANGES: Handle modified paragraphs (word-level diffs)
@@ -103,55 +179,90 @@ class SerializerRevisionsMixin:
             paragraph = model.get_paragraph(para_id)
             if not paragraph:
                 continue
-            
-            # Get the current text from the model (already has placeholders if field_codes exist)
-            current_text = paragraph.plain_text
-            
-            # Extract the original paragraph XML
-            para_pattern = re.compile(
-                r'<w:p\s[^>]*w14:paraId="' + para_id + r'"[^>]*>(.*?)</w:p>',
-                re.DOTALL
+            modified_xml, next_rev_id = self._revise_modified_paragraph(
+                modified_xml, paragraph, author, para_timestamps.get(para_id, timestamp), next_rev_id, model
             )
-            match = para_pattern.search(modified_xml)
-            if not match:
-                continue
-            
-            original_para_content = match.group(1)
-            
-            # Use field codes from paragraph (stored at parse time)
-            # This ensures consistent placeholders between model text and original
-            field_codes = paragraph.field_codes
-            
-            if field_codes:
-                # Extract original visible text and inject the same placeholders
-                original_text = self._extract_visible_text_from_para_xml(original_para_content)
-                original_text_with_placeholders = self._inject_placeholders_into_text(
-                    original_text, field_codes
-                )
-                logger.debug("Paragraph %s has %d field code(s)", para_id, len(field_codes))
-            else:
-                # No field codes - extract original text directly
-                _, _, original_text_with_placeholders = self._extract_field_codes(
-                    original_para_content
-                )
-                if original_text_with_placeholders is None:
-                    continue
-            
-            # current_text already has placeholders (from paragraph.plain_text)
-            # Compute word-level diff (on placeholder-containing texts)
-            diff_result = compute_diff(original_text_with_placeholders, current_text)
-            
-            if not diff_result.has_changes:
-                continue
-            
-            # Apply diff-based track changes to this paragraph
-            # Pass field_codes so they can be restored after generating content
-            modified_xml, next_rev_id = self._apply_diff_to_paragraph(
-                modified_xml, para_id, diff_result, author, timestamp, next_rev_id, model,
-                field_codes=field_codes
-            )
+            self._tracked_rebuilt.add(para_id)
         
         return modified_xml
+
+    @staticmethod
+    def _latest_revision_timestamps(model: DocumentModel) -> Dict[str, datetime]:
+        """``para_id -> timestamp`` of each paragraph's latest pending revision (H8)."""
+        latest: Dict[str, datetime] = {}
+        for revision in model.revisions.get_pending_revisions():
+            ts = revision.timestamp
+            if ts is None:
+                continue
+            if ts.tzinfo is None:
+                ts = ts.replace(tzinfo=timezone.utc)
+            if revision.para_id not in latest or ts > latest[revision.para_id]:
+                latest[revision.para_id] = ts
+        return latest
+
+    def _revise_modified_paragraph(
+        self,
+        modified_xml: str,
+        paragraph: Paragraph,
+        author: str,
+        timestamp: datetime,
+        next_rev_id: int,
+        model: DocumentModel,
+        tracked: bool = True,
+    ) -> Tuple[str, int]:
+        """Apply one existing paragraph's word-level diff to ``modified_xml``.
+
+        ``tracked=False`` writes the same diff as a plain edit (H5). ``modified_xml``
+        may be the whole document or just that paragraph's ``<w:p>`` (the H3
+        degrade probe). Returns it unchanged if the paragraph is absent or has no
+        changes.
+        """
+        from src.diff_utils import compute_diff
+
+        para_id = paragraph.para_id
+        # Get the current text from the model (already has placeholders if field_codes exist)
+        current_text = paragraph.plain_text
+        
+        # Extract the original paragraph XML
+        match = find_paragraph(modified_xml, para_id)
+        if not match:
+            return modified_xml, next_rev_id
+        
+        original_para_content = match.group(1)
+        
+        # Use field codes from paragraph (stored at parse time)
+        # This ensures consistent placeholders between model text and original
+        field_codes = paragraph.field_codes
+        
+        if field_codes:
+            # Extract original visible text and inject the same placeholders
+            original_text = self._visible_text_with_box_markers(original_para_content, field_codes)
+            original_text_with_placeholders = self._inject_placeholders_into_text(
+                original_text, field_codes
+            )
+            logger.debug("Paragraph %s has %d field code(s)", para_id, len(field_codes))
+        else:
+            # No field codes - extract original text directly
+            _, _, original_text_with_placeholders = self._extract_field_codes(
+                original_para_content
+            )
+            if original_text_with_placeholders is None:
+                return modified_xml, next_rev_id
+        
+        # current_text already has placeholders (from paragraph.plain_text)
+        # Compute word-level diff (on placeholder-containing texts)
+        diff_result = compute_diff(original_text_with_placeholders, current_text)
+        
+        if not diff_result.has_changes:
+            return modified_xml, next_rev_id
+        
+        # Apply diff-based track changes to this paragraph
+        # Pass field_codes so they can be restored after generating content
+        return self._apply_diff_to_paragraph(
+            modified_xml, para_id, diff_result, author, timestamp, next_rev_id, model,
+            field_codes=field_codes, tracked=tracked,
+            original_text=original_text_with_placeholders, paragraph=paragraph,
+        )
     
     def _get_max_revision_id(self, doc_xml: str) -> int:
         """Find the highest revision ID used in document.xml."""
@@ -166,15 +277,11 @@ class SerializerRevisionsMixin:
     def _extract_original_para_text(self, doc_xml: str, para_id: str) -> Optional[str]:
         """Extract the visible text from a paragraph in the original DOCX XML."""
         # Find the paragraph by para_id
-        para_pattern = re.compile(
-            r'<w:p\s[^>]*w14:paraId="' + para_id + r'"[^>]*>(.*?)</w:p>',
-            re.DOTALL
-        )
-        match = para_pattern.search(doc_xml)
+        match = find_paragraph(doc_xml, para_id)
         if not match:
             return None
         
-        para_content = match.group(1)
+        para_content = strip_text_boxes(match.group(1))
         
         # Extract text from <w:t> elements, excluding <w:delText>
         # First remove deletion content
@@ -200,7 +307,7 @@ class SerializerRevisionsMixin:
         
         # Remove existing deletions for character counting
         # (We count visible text only, same as how the parser does it)
-        content_without_del = re.sub(r'<w:del\b[^>]*>.*?</w:del>', '', para_content, flags=re.DOTALL)
+        content_without_del = strip_text_boxes(MOVE_BLOCK_RE.sub('', DEL_BLOCK_RE.sub('', para_content)))
         
         # Parse through the content looking for markers and text
         # Use a simple sequential scan
@@ -258,10 +365,14 @@ class SerializerRevisionsMixin:
     def _map_anchor_positions_through_diff(
         self,
         diff_result,
-        anchors: List[Dict]
+        anchors: List[Dict],
+        deleted_in_output: bool = True,
     ) -> List[Dict]:
         """
         Map comment anchor positions from original text to OUTPUT text through diff operations.
+
+        ``deleted_in_output=False`` is the plain-edit case (H5): deleted text is
+        dropped rather than kept in ``<w:del>``, so it takes no output space.
         
         Key insight: The OUTPUT text includes BOTH visible and deleted text:
         - EQUAL: text appears in output at current position
@@ -317,10 +428,11 @@ class SerializerRevisionsMixin:
                 
             elif op.op == DiffOperation.DELETE:
                 # Deleted text: original chars appear in output (inside <w:del>)
-                chunks.append((orig_pos, orig_pos + op_len, output_pos, output_pos + op_len))
-                op_ranges.append(('DELETE', orig_pos, orig_pos + op_len, output_pos, output_pos + op_len))
+                out_len = op_len if deleted_in_output else 0
+                chunks.append((orig_pos, orig_pos + op_len, output_pos, output_pos + out_len))
+                op_ranges.append(('DELETE', orig_pos, orig_pos + op_len, output_pos, output_pos + out_len))
                 orig_pos += op_len
-                output_pos += op_len
+                output_pos += out_len
                 
             elif op.op == DiffOperation.INSERT:
                 # Inserted text adds to output but doesn't consume original positions
@@ -353,12 +465,12 @@ class SerializerRevisionsMixin:
                     # Last chunk: include end boundary
                     if orig_start <= pos <= orig_end:
                         offset = pos - orig_start
-                        return output_start + offset
+                        return output_start + min(offset, output_end - output_start)
                 else:
                     # Not last chunk: exclude end boundary so next chunk gets it
                     if orig_start <= pos < orig_end:
                         offset = pos - orig_start
-                        return output_start + offset
+                        return output_start + min(offset, output_end - output_start)
             
             # Beyond all chunks - return final output position
             return final_output_pos
@@ -435,7 +547,8 @@ class SerializerRevisionsMixin:
         self,
         content_xml: str,
         anchor_positions: List[Dict],
-        original_runs: List[Dict]
+        original_runs: List[Dict],
+        extra_items: Optional[List[Tuple[int, str]]] = None,
     ) -> str:
         """
         Insert comment anchor markers at the specified character positions.
@@ -447,15 +560,18 @@ class SerializerRevisionsMixin:
             content_xml: The generated content XML (runs with track changes)
             anchor_positions: List with 'comment_id', 'new_start', 'new_end'
             original_runs: The original runs with formatting info
+            extra_items: ``(output_pos, xml)`` zero-width elements kept from the
+                source paragraph (existing deletions, bookmarks …; H5), placed in
+                the same pass so their own text is never counted
             
         Returns:
             Content XML with anchor markers inserted
         """
-        if not anchor_positions:
+        if not anchor_positions and not extra_items:
             return content_xml
         
         # Build list of markers to insert: (char_pos, marker_xml, is_end)
-        markers = []
+        markers = [(pos, xml, False) for pos, xml in (extra_items or [])]
         for ap in anchor_positions:
             start_marker = f'<w:commentRangeStart w:id="{ap["comment_id"]}"/>'
             end_marker = f'<w:commentRangeEnd w:id="{ap["comment_id"]}"/>'
@@ -472,7 +588,9 @@ class SerializerRevisionsMixin:
         marker_idx = 0
         
         # Find all runs in the content and track their text positions
-        run_pattern = re.compile(r'(<w:(?:ins|del)[^>]*>)?<w:r[^>]*>.*?</w:r>(</w:(?:ins|del)>)?', re.DOTALL)
+        run_pattern = re.compile(
+            r'(?:<w:(?:ins|del)\b[^>]*>){0,2}<w:r[^>]*>.*?</w:r>(?:</w:(?:ins|del)>){0,2}', re.DOTALL
+        )
         
         last_end = 0
         for match in run_pattern.finditer(content_xml):
@@ -534,10 +652,20 @@ class SerializerRevisionsMixin:
         timestamp: datetime,
         next_rev_id: int,
         model: Optional['DocumentModel'] = None,
-        field_codes: Optional[Dict[str, str]] = None
+        field_codes: Optional[Dict[str, str]] = None,
+        tracked: bool = True,
+        original_text: Optional[str] = None,
+        paragraph: Optional[Paragraph] = None,
     ) -> Tuple[str, int]:
         """
         Apply diff-based track changes to a paragraph.
+
+        H5: existing tracked changes survive — runs inside an existing ``<w:ins>``
+        keep that wrapper, and existing ``<w:del>`` blocks (and other zero-width
+        elements) are re-emitted at their mapped offsets. ``tracked=False``
+        writes the diff as a plain edit (deleted text dropped, inserted text in
+        plain runs). ``original_text`` is the diff's original side, used to place
+        zero-width elements when it differs from the visible run text.
         
         Uses word-level diff to identify what changed, then generates:
         - Regular runs for EQUAL text
@@ -573,21 +701,19 @@ class SerializerRevisionsMixin:
             logger.debug("Paragraph %s is self-closing (empty) - skipping diff application", para_id)
             return doc_xml, next_rev_id
         
-        # Find the closing </w:p> tag
-        close_pos = doc_xml.find('</w:p>', content_start)
-        if close_pos == -1:
+        # Find the paragraph's own closing </w:p> (text boxes nest paragraphs)
+        para_end_pos = element_end(doc_xml, para_start_pos, 'p')
+        if para_end_pos == -1:
             logger.warning("Could not find closing </w:p> for paraId=%s", para_id)
             return doc_xml, next_rev_id
         
-        para_content = doc_xml[content_start:close_pos]
-        para_end_pos = close_pos + len('</w:p>')
+        para_content = doc_xml[content_start:para_end_pos - len('</w:p>')]
         
         logger.debug("Processing para %s", para_id)
         logger.debug("  Original content length: %d", len(para_content))
         
-        # Extract paragraph properties (pPr) - at the start
-        pPr_match = re.search(r'<w:pPr[^>]*>.*?</w:pPr>', para_content, re.DOTALL)
-        pPr = pPr_match.group(0) if pPr_match else ''
+        # Extract paragraph properties (pPr) - its first child, nesting-aware (H5)
+        pPr = first_element(para_content, 'pPr') if para_content.lstrip().startswith('<w:pPr') else ''
         
         # Get comment anchors from the ORIGINAL XML, not from the model
         # (Model anchors may have been shifted during editing)
@@ -595,18 +721,34 @@ class SerializerRevisionsMixin:
         for a in anchors_to_map:
             logger.debug("  Found original anchor for comment %s: chars %d-%d", a['comment_id'], a['start_offset'], a['end_offset'])
         
-        # Extract commentReference runs - MUST be restrictive to avoid greedy matching
-        ref_run_pattern = r'<w:r\b[^>]*>(?:<w:rPr>(?:<[^>]+/>|<[^/][^>]*>[^<]*</[^>]+>)*</w:rPr>)?<w:commentReference[^/]*/></w:r>'
-        comment_ref_runs = re.findall(ref_run_pattern, para_content)
+        # commentReference runs go back at the end (any rPr, including a tracked
+        # formatting change; never one inside an existing deletion)
+        comment_ref_runs = [
+            m.group(0)
+            for m in re.finditer(r'<w:r(?=[\s>])[^>]*>.*?</w:r>', DEL_BLOCK_RE.sub('', strip_text_boxes(para_content)), re.DOTALL)
+            if '<w:commentReference' in m.group(0)
+        ]
         
         logger.debug("  Found: %d anchors to map, %d refRuns", len(anchors_to_map), len(comment_ref_runs))
         
-        # Extract original runs with their formatting for preservation
-        original_runs = self._extract_runs_with_formatting(para_content)
-        logger.debug("  Extracted %d original runs with formatting", len(original_runs))
+        # Original runs (with formatting and any existing <w:ins> wrapper) and the
+        # zero-width elements that must survive in place (H5)
+        # Text boxes carried by [TEXT_BOX_n] markers are written back from the markers (H17)
+        box_markers = bool(field_codes) and any(is_text_box_marker(ph) for ph in field_codes)
+        original_runs, zero_width = self._scan_paragraph_content(para_content, skip_text_boxes=box_markers)
+        logger.debug("  Extracted %d original runs, %d zero-width items", len(original_runs), len(zero_width))
         
+        # Anchor positions are visible-text offsets; the diff's original side may hold
+        # placeholders and markers, so carry them across first
+        if anchors_to_map and original_text is not None:
+            to_diff = self._offset_mapper(''.join(r['text'] for r in original_runs), original_text)
+            for a in anchors_to_map:
+                a['start_offset'], a['end_offset'] = to_diff(a['start_offset']), to_diff(a['end_offset'])
+
         # Map anchor positions through the diff
-        mapped_anchors = self._map_anchor_positions_through_diff(diff_result, anchors_to_map)
+        mapped_anchors = self._map_anchor_positions_through_diff(
+            diff_result, anchors_to_map, deleted_in_output=tracked
+        )
         for ma in mapped_anchors:
             logger.debug("  Mapped anchor %s: new chars %d-%d", ma['comment_id'], ma['new_start'], ma['new_end'])
         
@@ -614,6 +756,10 @@ class SerializerRevisionsMixin:
         timestamp_str = timestamp.strftime('%Y-%m-%dT%H:%M:%SZ')
         safe_author = html.escape(author)
         rsid = generate_hex_id(set())
+        ctx = _EmitContext(safe_author, timestamp_str, next_rev_id)
+        ctx.cuts = {z['pos'] for z in zero_width}
+        if paragraph is None and model is not None:
+            paragraph = model.get_paragraph(para_id)
         
         # Get revised HTML formatting if available
         revised_html = self._formatting_info.get(para_id, '')
@@ -626,10 +772,14 @@ class SerializerRevisionsMixin:
         content_parts = []
         original_text_pos = 0  # Track position in original text for formatting lookup
         revised_text_pos = 0  # Track position in revised text for formatting lookup
+        operations = diff_result.operations
+        last_delete_start: Optional[int] = None  # original pos of a DELETE directly before this op
         
-        for op in diff_result.operations:
+        for op_index, op in enumerate(operations):
+            if op.op == DiffOperation.DELETE:
+                delete_start = original_text_pos
             if op.op == DiffOperation.EQUAL:
-                if field_codes and '[CITATION_' in op.text:
+                if field_codes and PLACEHOLDER_RE.search(op.text):
                     # Field code placeholders are longer than their display text,
                     # so we must split to keep original_text_pos aligned with original_runs
                     segments = self._split_text_at_field_code_placeholders(op.text, field_codes)
@@ -642,65 +792,59 @@ class SerializerRevisionsMixin:
                         elif has_revised_formatting:
                             runs_xml = self._generate_equal_runs_with_formatting(
                                 original_runs, seg_text, original_text_pos, revised_text_pos,
-                                revised_formatting_segments, rsid, safe_author, timestamp_str, next_rev_id
+                                revised_formatting_segments, rsid, safe_author, timestamp_str, ctx.next_rev_id
                             )
-                            rPrChange_count = runs_xml.count('<w:rPrChange')
-                            next_rev_id += rPrChange_count
+                            ctx.next_rev_id += runs_xml.count('<w:rPrChange')
                             content_parts.append(runs_xml)
                         else:
-                            runs_xml = self._generate_runs_for_text_range(
-                                original_runs, seg_text, original_text_pos, rsid, is_delete=False
-                            )
-                            content_parts.append(runs_xml)
+                            content_parts.append(self._emit_original_range(
+                                original_runs, seg_text, original_text_pos, rsid, ctx,
+                                delete=False, tracked=tracked,
+                            ))
                         original_text_pos += orig_advance
                         revised_text_pos += len(seg_text)
                 elif has_revised_formatting:
                     runs_xml = self._generate_equal_runs_with_formatting(
                         original_runs, op.text, original_text_pos, revised_text_pos,
-                        revised_formatting_segments, rsid, safe_author, timestamp_str, next_rev_id
+                        revised_formatting_segments, rsid, safe_author, timestamp_str, ctx.next_rev_id
                     )
-                    rPrChange_count = runs_xml.count('<w:rPrChange')
-                    next_rev_id += rPrChange_count
+                    ctx.next_rev_id += runs_xml.count('<w:rPrChange')
                     content_parts.append(runs_xml)
                     original_text_pos += len(op.text)
                     revised_text_pos += len(op.text)
                 else:
-                    runs_xml = self._generate_runs_for_text_range(
-                        original_runs, op.text, original_text_pos, rsid, is_delete=False
-                    )
-                    content_parts.append(runs_xml)
+                    content_parts.append(self._emit_original_range(
+                        original_runs, op.text, original_text_pos, rsid, ctx,
+                        delete=False, tracked=tracked,
+                    ))
                     original_text_pos += len(op.text)
                     revised_text_pos += len(op.text)
                 
             elif op.op == DiffOperation.DELETE:
-                if field_codes and '[CITATION_' in op.text:
+                if field_codes and PLACEHOLDER_RE.search(op.text):
                     segments = self._split_text_at_field_code_placeholders(op.text, field_codes)
                     for seg_type, seg_text, orig_advance in segments:
                         if seg_type == 'placeholder':
-                            runs_xml = self._generate_runs_for_text_range(
-                                original_runs, seg_text[:orig_advance], original_text_pos, rsid, is_delete=True
-                            )
+                            # The whole placeholder, so output offsets match the diff side;
+                            # _restore_field_codes swaps it for the field in deleted form (H8).
+                            if tracked:
+                                content_parts.append(
+                                    f'<w:del w:id="{ctx.take_id()}" w:author="{ctx.safe_author}" '
+                                    f'w:date="{ctx.timestamp_str}"><w:r w:rsidDel="{rsid}">'
+                                    f'<w:delText xml:space="preserve">{html.escape(seg_text)}</w:delText>'
+                                    f'</w:r></w:del>'
+                                )
                         else:
-                            runs_xml = self._generate_runs_for_text_range(
-                                original_runs, seg_text, original_text_pos, rsid, is_delete=True
-                            )
-                        content_parts.append(
-                            f'<w:del w:id="{next_rev_id}" w:author="{safe_author}" w:date="{timestamp_str}">'
-                            f'{runs_xml}'
-                            f'</w:del>'
-                        )
-                        next_rev_id += 1
+                            content_parts.append(self._emit_original_range(
+                                original_runs, seg_text, original_text_pos, rsid, ctx,
+                                delete=True, tracked=tracked,
+                            ))
                         original_text_pos += orig_advance
                 else:
-                    runs_xml = self._generate_runs_for_text_range(
-                        original_runs, op.text, original_text_pos, rsid, is_delete=True
-                    )
-                    content_parts.append(
-                        f'<w:del w:id="{next_rev_id}" w:author="{safe_author}" w:date="{timestamp_str}">'
-                        f'{runs_xml}'
-                        f'</w:del>'
-                    )
-                    next_rev_id += 1
+                    content_parts.append(self._emit_original_range(
+                        original_runs, op.text, original_text_pos, rsid, ctx,
+                        delete=True, tracked=tracked,
+                    ))
                     original_text_pos += len(op.text)
                 # DELETE doesn't advance revised_text_pos since text is removed
                 
@@ -710,36 +854,52 @@ class SerializerRevisionsMixin:
                     # Generate runs with formatting from revised HTML, with rPrChange
                     runs_xml = self._generate_insert_runs_with_formatting(
                         op.text, revised_text_pos, revised_formatting_segments,
-                        rsid, safe_author, timestamp_str, next_rev_id
+                        rsid, safe_author, timestamp_str, ctx.next_rev_id
                     )
                     # Count IDs used (both ins and rPrChange)
-                    ins_count = runs_xml.count('<w:ins ')
-                    rPrChange_count = runs_xml.count('<w:rPrChange')
-                    next_rev_id += ins_count + rPrChange_count
+                    ctx.next_rev_id += runs_xml.count('<w:ins ') + runs_xml.count('<w:rPrChange')
                     content_parts.append(runs_xml)
                 else:
-                    # No formatting info - plain text insert
-                    safe_text = html.escape(_sanitize_for_xml(op.text))
-                    content_parts.append(
-                        f'<w:ins w:id="{next_rev_id}" w:author="{safe_author}" w:date="{timestamp_str}">'
-                        f'<w:r w:rsidR="{rsid}"><w:t xml:space="preserve">{safe_text}</w:t></w:r>'
-                        f'</w:ins>'
-                    )
-                    next_rev_id += 1
+                    # No formatting info (plain-text edit): inherit from the original runs
+                    replaced_pos = last_delete_start
+                    if replaced_pos is None and op_index + 1 < len(operations) \
+                            and operations[op_index + 1].op == DiffOperation.DELETE:
+                        replaced_pos = original_text_pos
+                    rPr = self._inherited_rpr_for_insert(original_runs, original_text_pos, replaced_pos)
+                    if tracked:
+                        safe_text = html.escape(_sanitize_for_xml(op.text))
+                        content_parts.append(
+                            f'<w:ins w:id="{ctx.take_id()}" w:author="{safe_author}" w:date="{timestamp_str}">'
+                            f'<w:r w:rsidR="{rsid}">{rPr}<w:t xml:space="preserve">{safe_text}</w:t></w:r>'
+                            f'</w:ins>'
+                        )
+                    else:
+                        content_parts.append(
+                            self._plain_insert_runs(op.text, revised_text_pos, rPr, rsid, paragraph)
+                        )
                 
                 revised_text_pos += len(op.text)
                 # INSERT doesn't advance original_text_pos since it's new text
+
+            last_delete_start = delete_start if op.op == DiffOperation.DELETE else None
+        
+        # Zero-width elements (existing deletions, bookmarks, page breaks …) go
+        # back at their mapped offsets, in the same pass as the comment markers
+        extra_items = self._map_zero_width_items(
+            zero_width, original_runs, original_text, diff_result, ctx, tracked
+        )
+        next_rev_id = ctx.next_rev_id
         
         # Join content and insert anchor markers at mapped positions
         content_xml = ''.join(content_parts)
-        if mapped_anchors:
+        if mapped_anchors or extra_items:
             content_xml = self._insert_anchor_markers_at_positions(
-                content_xml, mapped_anchors, original_runs
+                content_xml, mapped_anchors, original_runs, extra_items
             )
         
         # Restore field codes (replace placeholders with original field code XML)
         if field_codes:
-            content_xml = self._restore_field_codes(content_xml, field_codes)
+            content_xml = self._restore_field_codes(content_xml, field_codes, para_id)
         
         # Rebuild paragraph in correct order:
         # 1. pPr (paragraph properties)
@@ -758,6 +918,166 @@ class SerializerRevisionsMixin:
         logger.debug("  Result length: %d (was %d)", len(result), len(doc_xml))
         
         return result, next_rev_id
+
+    @staticmethod
+    def _split_by_existing_insertion(
+        original_runs: List[Dict], text: str, start_pos: int, cuts: Set[int] = frozenset()
+    ) -> List[list]:
+        """Cut original text ``[start_pos, +len(text))`` where its existing-``<w:ins>``
+        membership changes, and at every offset in ``cuts`` (where a zero-width
+        element goes back, so it never lands inside a wrapper):
+        ``[[text, start, ins_open, ins_key], …]``."""
+        groups: List[list] = []
+        offset = 0
+        while offset < len(text):
+            pos = start_pos + offset
+            run = next((r for r in original_runs if r['start_pos'] <= pos < r['end_pos']), None)
+            n = len(text) - offset if run is None else min(run['end_pos'] - pos, len(text) - offset)
+            next_cut = min((c for c in cuts if pos < c < pos + n), default=None)
+            if next_cut is not None:
+                n = next_cut - pos
+            key = run.get('ins_key') if run else None
+            if groups and groups[-1][3] == key and pos not in cuts:
+                groups[-1][0] += text[offset:offset + n]
+            else:
+                groups.append([text[offset:offset + n], pos, run.get('ins_open') if run else None, key])
+            offset += n
+        return groups
+
+    def _emit_original_range(
+        self,
+        original_runs: List[Dict],
+        text: str,
+        start_pos: int,
+        rsid: str,
+        ctx: _EmitContext,
+        *,
+        delete: bool,
+        tracked: bool,
+    ) -> str:
+        """Runs for original text kept (EQUAL) or deleted (DELETE) by the diff (H5).
+
+        Text from an existing insertion stays wrapped in that insertion. A tracked
+        deletion of it nests Stet's ``<w:del>`` inside the insertion, as Word does
+        ("A inserted, B deleted"). An untracked deletion emits nothing.
+        """
+        if delete and not tracked:
+            return ''
+        parts = []
+        for group_text, group_start, ins_open, ins_key in self._split_by_existing_insertion(
+            original_runs, text, start_pos, ctx.cuts
+        ):
+            runs_xml = self._generate_runs_for_text_range(
+                original_runs, group_text, group_start, rsid, is_delete=delete
+            )
+            if delete:
+                runs_xml = (
+                    f'<w:del w:id="{ctx.take_id()}" w:author="{ctx.safe_author}" w:date="{ctx.timestamp_str}">'
+                    f'{runs_xml}</w:del>'
+                )
+            if ins_open:
+                runs_xml = ctx.existing_ins_open(ins_open, ins_key) + runs_xml + '</w:ins>'
+            parts.append(runs_xml)
+        return ''.join(parts)
+
+    def _plain_insert_runs(
+        self,
+        text: str,
+        revised_pos: int,
+        inherited_rpr: str,
+        rsid: str,
+        paragraph: Optional[Paragraph],
+    ) -> str:
+        """Plain (untracked) runs for inserted text (H5).
+
+        Formatting is inherited as for a tracked insertion (H1), unless the model's
+        run at that position carries different explicit character formatting
+        (bold, italic, …), which then wins.
+        """
+        out = []
+        for piece, formatting in self._model_formatting_pieces(paragraph, text, revised_pos):
+            rpr = inherited_rpr
+            if formatting is not None and not formatting.is_empty():
+                model_set = {
+                    name for name in ('bold', 'italic', 'underline', 'superscript', 'subscript')
+                    if getattr(formatting, name)
+                }
+                if model_set != self._parse_rPr_to_formatting_set(inherited_rpr):
+                    rpr = self._build_rpr_xml(formatting)
+            safe_text = html.escape(_sanitize_for_xml(piece))
+            out.append(f'<w:r w:rsidR="{rsid}">{rpr}<w:t xml:space="preserve">{safe_text}</w:t></w:r>')
+        return ''.join(out)
+
+    @staticmethod
+    def _model_formatting_pieces(
+        paragraph: Optional[Paragraph], text: str, revised_pos: int
+    ) -> List[Tuple[str, object]]:
+        """Split inserted ``text`` at the model's run boundaries: ``[(piece, RunFormatting|None)]``."""
+        if paragraph is None or paragraph.field_codes:
+            return [(text, None)]
+        spans = []
+        offset = 0
+        for run in paragraph.runs:
+            if run.is_deleted():
+                continue
+            spans.append((offset, offset + len(run.text), run.formatting))
+            offset += len(run.text)
+        pieces: List[Tuple[str, object]] = []
+        i = 0
+        while i < len(text):
+            pos = revised_pos + i
+            span = next((s for s in spans if s[0] <= pos < s[1]), None)
+            n = len(text) - i if span is None else min(span[1] - pos, len(text) - i)
+            pieces.append((text[i:i + n], span[2] if span else None))
+            i += n
+        return pieces
+
+    def _map_zero_width_items(
+        self,
+        zero_width: List[Dict],
+        original_runs: List[Dict],
+        original_text: Optional[str],
+        diff_result,
+        ctx: _EmitContext,
+        tracked: bool,
+    ) -> List[Tuple[int, str]]:
+        """``(output_pos, xml)`` for each zero-width element of the source paragraph (H5).
+
+        Positions are visible-run offsets; when the diff's original side differs
+        from the run text (citation placeholders), they are first carried across.
+        An element that sat inside an existing insertion is re-wrapped in it.
+        """
+        if not zero_width:
+            return []
+        raw = ''.join(r['text'] for r in original_runs)
+        to_diff = self._offset_mapper(raw, original_text if original_text is not None else raw)
+        pseudo = [
+            {'comment_id': str(i), 'start_offset': to_diff(z['pos']), 'end_offset': to_diff(z['pos'])}
+            for i, z in enumerate(zero_width)
+        ]
+        mapped = self._map_anchor_positions_through_diff(diff_result, pseudo, deleted_in_output=tracked)
+        items = []
+        for z, m in zip(zero_width, mapped):
+            xml = z['xml']
+            if z.get('ins_open'):
+                xml = ctx.existing_ins_open(z['ins_open'], z.get('ins_key')) + xml + '</w:ins>'
+            items.append((m['new_start'], xml))
+        return items
+
+    @staticmethod
+    def _offset_mapper(source: str, target: str):
+        """Map offsets in ``source`` to the matching offsets in ``target``."""
+        if source == target:
+            return lambda pos: pos
+        import difflib
+        opcodes = difflib.SequenceMatcher(None, source, target, autojunk=False).get_opcodes()
+
+        def to_target(pos: int) -> int:
+            for tag, i1, i2, j1, _j2 in opcodes:
+                if i1 <= pos < i2:
+                    return j1 + (pos - i1 if tag == 'equal' else 0)
+            return len(target)
+        return to_target
     
     def _apply_revisions_to_paragraph(
         self,
@@ -771,16 +1091,11 @@ class SerializerRevisionsMixin:
         Uses the diff_utils approach for track changes.
         """
         # Find the paragraph by para_id
-        para_pattern = re.compile(
-            r'(<w:p\s[^>]*w14:paraId="' + paragraph.para_id + r'"[^>]*>.*?</w:p>)',
-            re.DOTALL
-        )
-        
-        match = para_pattern.search(doc_xml)
+        match = find_paragraph(doc_xml, paragraph.para_id)
         if not match:
             return doc_xml
         
-        para_xml = match.group(1)
+        para_xml = match.group(0)
         
         # Sort revisions by position (reverse for safe modification)
         sorted_revisions = sorted(revisions, key=lambda r: r.start_offset, reverse=True)
@@ -1021,25 +1336,31 @@ class SerializerRevisionsMixin:
         """
         runs = []
         
-        # Pattern to match runs with text
-        run_pattern = re.compile(
-            r'<w:r(?:\s[^>]*)?>(.*?)</w:r>',
-            re.DOTALL
-        )
-        
-        for match in run_pattern.finditer(para_xml):
-            # Extract text from this run (excluding deleted text)
-            run_content = match.group(1)
-            
+        run_open = re.compile(r'<w:r(?:\s[^>]*)?>')
+
+        pos = 0
+        while True:
+            match = run_open.search(para_xml, pos)
+            if not match:
+                break
+            end = element_end(para_xml, match.start(), 'r')
+            if end == -1:
+                break
+            pos = end
+            # A run holding a text box adds no text of its own.
+            run_content = para_xml[match.end():end]
+            if '<w:txbxContent' in run_content:
+                continue
+
             # Get text (not delText)
             text = ''
             for t_match in re.finditer(r'<w:t[^>]*>([^<]*)</w:t>', run_content):
                 text += t_match.group(1)
-            
+
             if text:
                 runs.append({
                     'start': match.start(),
-                    'end': match.end(),
+                    'end': end,
                     'length': len(text),
                     'text': text
                 })
@@ -1059,6 +1380,23 @@ class SerializerRevisionsMixin:
         para_id_pattern = re.compile(r'w14:paraId="([^"]+)"')
         return set(para_id_pattern.findall(doc_xml))
     
+    @staticmethod
+    def _tracked_deleted_para_ids(
+        model: DocumentModel, original_para_ids: set, model_para_ids: set
+    ) -> set:
+        """Paragraphs to mark as deleted: recorded tracked deletions, plus pending
+        deletion revisions for paragraphs no longer in the model (models saved
+        before H9 lack the record)."""
+        candidates = {pid for pid, tracked in model._deleted_para_ids.items() if tracked}
+        candidates |= {
+            r.para_id for r in model.revisions.get_pending_revisions()
+            if r.revision_type == RevisionType.DELETION and r.para_id not in model_para_ids
+        }
+        missing = candidates - original_para_ids
+        if missing:
+            logger.warning("Deleted paragraphs not in the source, skipped: %s", sorted(missing))
+        return (candidates & original_para_ids) - model_para_ids
+
     def _mark_paragraph_as_deleted(
         self,
         doc_xml: str,
@@ -1100,8 +1438,7 @@ class SerializerRevisionsMixin:
         close_tag = match.group(3)
         
         # Extract paragraph properties (pPr) - these should NOT be wrapped in del
-        pPr_match = re.match(r'(<w:pPr\b.*?</w:pPr>)', content, re.DOTALL)
-        pPr = pPr_match.group(1) if pPr_match else ''
+        pPr = first_element(content, 'pPr') if content.startswith('<w:pPr') else ''
         remaining_content = content[len(pPr):] if pPr else content
         
         # Format timestamp
@@ -1110,6 +1447,12 @@ class SerializerRevisionsMixin:
         timestamp_str = timestamp.strftime('%Y-%m-%dT%H:%M:%SZ')
         safe_author = html.escape(author)
         rsid = generate_hex_id(set())  # Generate a unique session ID
+
+        # The paragraph mark is deleted too, so accepting removes the paragraph (H14)
+        if '<w:del ' not in (_MARK_RPR_RE.search(pPr) or [''])[0]:
+            mark = f'<w:del w:id="{next_rev_id}" w:author="{safe_author}" w:date="{timestamp_str}"/>'
+            next_rev_id += 1
+            pPr = _with_mark(pPr, mark)
         
         # Wrap all runs in <w:del>
         # Find all runs and wrap each one
@@ -1140,7 +1483,15 @@ class SerializerRevisionsMixin:
             next_rev_id += 1
             return del_xml
         
-        wrapped_content = run_pattern.sub(wrap_run_in_del, remaining_content)
+        # Existing deletions are already deleted: keep them as they are (H5)
+        pieces = []
+        last = 0
+        for block in DEL_BLOCK_RE.finditer(remaining_content):
+            pieces.append(run_pattern.sub(wrap_run_in_del, remaining_content[last:block.start()]))
+            pieces.append(block.group(0))
+            last = block.end()
+        pieces.append(run_pattern.sub(wrap_run_in_del, remaining_content[last:]))
+        wrapped_content = ''.join(pieces)
         
         # Reconstruct the paragraph
         new_para = f'{open_tag}{pPr}{wrapped_content}{close_tag}'
@@ -1159,13 +1510,19 @@ class SerializerRevisionsMixin:
         before_para_id: Optional[str],
         author: str,
         timestamp: datetime,
-        next_rev_id: int
+        next_rev_id: int,
+        tracked: bool = True,
+        source_para_id: Optional[str] = None,
     ) -> Tuple[str, int]:
         """
         Insert a new paragraph into the document XML, wrapped in <w:ins>.
         
         This is used when a paragraph exists in the model but not in the original
-        document. The entire paragraph content is marked as inserted.
+        document. The entire paragraph content is marked as inserted, and so is
+        its paragraph mark (H14). It takes the properties of ``source_para_id``
+        (the paragraph it was added next to; default: its neighbour), as Word
+        does when Enter splits a paragraph.
+        Untracked (``tracked=False``) it is written without revision markup.
         
         Args:
             doc_xml: The document.xml content
@@ -1188,13 +1545,18 @@ class SerializerRevisionsMixin:
         safe_author = html.escape(author)
         rsid = generate_hex_id(set())  # Generate a unique session ID
         
+        ppr = self._neighbour_ppr(doc_xml, source_para_id or after_para_id or before_para_id)
+        if tracked:
+            ppr = _with_mark(ppr, f'<w:ins w:id="{next_rev_id}" w:author="{safe_author}" w:date="{timestamp_str}"/>')
+            next_rev_id += 1
+
         # Generate the paragraph XML
         para_xml = self._generate_paragraph_xml(
-            paragraph, author, timestamp_str, rsid, next_rev_id
+            paragraph, author, timestamp_str, rsid, next_rev_id, ppr=ppr, tracked=tracked
         )
         
         # Count how many revision IDs we used
-        ins_count = para_xml.count('<w:ins ')
+        ins_count = para_xml.count('<w:ins ') - ppr.count('<w:ins ')
         next_rev_id += ins_count if ins_count > 0 else 1
         
         # Find insertion position
@@ -1215,11 +1577,7 @@ class SerializerRevisionsMixin:
                 insert_pos = first_para.start() if first_para else len(doc_xml)
         elif after_para_id:
             # Find the closing tag of the paragraph to insert after
-            after_pattern = re.compile(
-                r'<w:p\s[^>]*w14:paraId="' + re.escape(after_para_id) + r'"[^>]*>.*?</w:p>',
-                re.DOTALL
-            )
-            match = after_pattern.search(doc_xml)
+            match = find_paragraph(doc_xml, after_para_id)
             if match:
                 insert_pos = match.end()
                 
@@ -1280,13 +1638,30 @@ class SerializerRevisionsMixin:
         logger.debug("Inserted new paragraph %s", paragraph.para_id)
         return result, next_rev_id
     
+    def _neighbour_ppr(self, doc_xml: str, para_id: Optional[str]) -> str:
+        """The cleaned pPr of body paragraph ``para_id``, or '' (none, not found, or in a table)."""
+        if not para_id:
+            return ''
+        match = re.search(r'<w:p\s[^>]*w14:paraId="' + re.escape(para_id) + r'"[^>]*>', doc_xml)
+        if not match:
+            return ''
+        before = doc_xml[:match.start()]
+        if len(re.findall(r'<w:tbl\b', before)) > len(re.findall(r'</w:tbl>', before)):
+            return ''
+        rest = doc_xml[match.end():]
+        if not rest.startswith('<w:pPr'):
+            return ''
+        return _clean_ppr(first_element(rest, 'pPr'))
+
     def _generate_paragraph_xml(
         self,
         paragraph: 'Paragraph',
         author: str,
         timestamp_str: str,
         rsid: str,
-        rev_id: int
+        rev_id: int,
+        ppr: str = '',
+        tracked: bool = True,
     ) -> str:
         """
         Generate Word XML for a new paragraph, with content wrapped in <w:ins>.
@@ -1312,26 +1687,27 @@ class SerializerRevisionsMixin:
         if field_codes:
             # Generate runs for each segment, restoring field codes
             runs_xml = self._generate_runs_with_field_codes(
-                text, field_codes, rsid, rev_id, safe_author, timestamp_str
+                text, field_codes, rsid, rev_id, safe_author, timestamp_str, tracked=tracked
             )
             
             para_xml = (
                 f'<w:p w14:paraId="{paragraph.para_id}" w14:textId="{paragraph.text_id}" '
                 f'w:rsidR="{rsid}" w:rsidRDefault="{rsid}">'
-                f'{runs_xml}'
+                f'{ppr}{runs_xml}'
                 f'</w:p>'
             )
             logger.debug("Generated new paragraph %s with %d field code(s)", paragraph.para_id, len(field_codes))
         else:
             # Simple case: no field codes, just plain text
             safe_text = html.escape(_sanitize_for_xml(text))
+            run = f'<w:r w:rsidR="{rsid}"><w:t xml:space="preserve">{safe_text}</w:t></w:r>'
+            if tracked:
+                run = f'<w:ins w:id="{rev_id}" w:author="{safe_author}" w:date="{timestamp_str}">{run}</w:ins>'
 
             para_xml = (
                 f'<w:p w14:paraId="{paragraph.para_id}" w14:textId="{paragraph.text_id}" '
                 f'w:rsidR="{rsid}" w:rsidRDefault="{rsid}">'
-                f'<w:ins w:id="{rev_id}" w:author="{safe_author}" w:date="{timestamp_str}">'
-                f'<w:r w:rsidR="{rsid}"><w:t xml:space="preserve">{safe_text}</w:t></w:r>'
-                f'</w:ins>'
+                f'{ppr}{run}'
                 f'</w:p>'
             )
         
@@ -1344,7 +1720,8 @@ class SerializerRevisionsMixin:
         rsid: str,
         rev_id: int,
         author: str,
-        timestamp_str: str
+        timestamp_str: str,
+        tracked: bool = True,
     ) -> str:
         """
         Generate Word runs for text containing field code placeholders.
@@ -1372,6 +1749,15 @@ class SerializerRevisionsMixin:
         result_parts = []
         current_pos = 0
         current_rev_id = rev_id
+
+        def text_run(segment: str) -> str:
+            nonlocal current_rev_id
+            safe_text = html.escape(_sanitize_for_xml(segment))
+            run = f'<w:r w:rsidR="{rsid}"><w:t xml:space="preserve">{safe_text}</w:t></w:r>'
+            if not tracked:
+                return run
+            current_rev_id += 1
+            return f'<w:ins w:id="{current_rev_id - 1}" w:author="{author}" w:date="{timestamp_str}">{run}</w:ins>'
         
         for match in placeholder_pattern.finditer(text):
             placeholder = match.group()
@@ -1380,14 +1766,7 @@ class SerializerRevisionsMixin:
             
             # Add text before the placeholder (wrapped in <w:ins>)
             if start > current_pos:
-                text_before = text[current_pos:start]
-                safe_text = html.escape(_sanitize_for_xml(text_before))
-                result_parts.append(
-                    f'<w:ins w:id="{current_rev_id}" w:author="{author}" w:date="{timestamp_str}">'
-                    f'<w:r w:rsidR="{rsid}"><w:t xml:space="preserve">{safe_text}</w:t></w:r>'
-                    f'</w:ins>'
-                )
-                current_rev_id += 1
+                result_parts.append(text_run(text[current_pos:start]))
             
             # Add the field code XML (not wrapped in ins - it's preserved content)
             if placeholder in field_codes:
@@ -1395,25 +1774,13 @@ class SerializerRevisionsMixin:
                 logger.debug("Restored field code %s in new paragraph", placeholder)
             else:
                 # Placeholder not found in field_codes - keep as text
-                safe_text = html.escape(_sanitize_for_xml(placeholder))
-                result_parts.append(
-                    f'<w:ins w:id="{current_rev_id}" w:author="{author}" w:date="{timestamp_str}">'
-                    f'<w:r w:rsidR="{rsid}"><w:t xml:space="preserve">{safe_text}</w:t></w:r>'
-                    f'</w:ins>'
-                )
-                current_rev_id += 1
+                result_parts.append(text_run(placeholder))
             
             current_pos = end
         
         # Add any remaining text after the last placeholder
         if current_pos < len(text):
-            text_after = text[current_pos:]
-            safe_text = html.escape(_sanitize_for_xml(text_after))
-            result_parts.append(
-                f'<w:ins w:id="{current_rev_id}" w:author="{author}" w:date="{timestamp_str}">'
-                f'<w:r w:rsidR="{rsid}"><w:t xml:space="preserve">{safe_text}</w:t></w:r>'
-                f'</w:ins>'
-            )
+            result_parts.append(text_run(text[current_pos:]))
         
         return ''.join(result_parts)
     

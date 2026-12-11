@@ -45,8 +45,9 @@ class TestProtectRestore:
 
         card = LLMTransportMixin.UNICODE_PROTECTION_MAP
         assert card.items() <= up.UNICODE_PROTECTION_MAP.items()  # every card entry intact
-        # The agent map adds exactly the M9d punctuation and nothing else.
-        assert set(up.UNICODE_PROTECTION_MAP) - set(card) == set(up.M9D_AGENT_ADDITIONS)
+        # The agent map adds exactly the agent-only punctuation (M9d + M9f) and
+        # nothing else.
+        assert set(up.UNICODE_PROTECTION_MAP) - set(card) == set(up.AGENT_ONLY_ADDITIONS)
 
     def test_dashes_round_trip(self):
         # M9d: en/em dash, ellipsis, non-breaking hyphen are protected agent-side.
@@ -105,19 +106,27 @@ class TestArgumentRecursion:
 # --------------------------------------------------------------------------- #
 
 class TestOutboundProtection:
+    def _openai_items(self, *messages):
+        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
+        return client._openai_input(list(messages))
+
     def test_openai_user_content_protected(self):
-        out = AgentLLMClient._message_to_openai(Message.user("require n ≥ 75"))
-        assert out["content"] == "require n __UNICODE_GTE__ 75"
+        _instructions, items = self._openai_items(Message.user("require n ≥ 75"))
+        assert items[0]["content"] == "require n __UNICODE_GTE__ 75"
+
+    def test_openai_system_instructions_protected(self):
+        instructions, _items = self._openai_items(Message.system("keep ≤ intact"))
+        assert instructions == "keep __UNICODE_LTE__ intact"
 
     def test_openai_tool_result_content_protected(self):
-        out = AgentLLMClient._message_to_openai(Message.tool("c1", "read_paragraph", "value ± 2"))
-        assert out["content"] == "value __UNICODE_PM__ 2"
+        _instructions, items = self._openai_items(Message.tool("c1", "read_paragraph", "value ± 2"))
+        assert items[0]["output"] == "value __UNICODE_PM__ 2"
 
     def test_openai_assistant_tool_call_arguments_protected(self):
         msg = Message.assistant("", [ToolCall(id="c1", name="edit_paragraph",
                                               arguments={"new_text": "x ≥ y"})])
-        out = AgentLLMClient._message_to_openai(msg)
-        args = json.loads(out["tool_calls"][0]["function"]["arguments"])
+        _instructions, items = self._openai_items(msg)
+        args = json.loads(items[0]["arguments"])
         assert args["new_text"] == "x __UNICODE_GTE__ y"
 
     def test_ollama_content_and_args_protected(self):
@@ -133,27 +142,20 @@ class TestOutboundProtection:
 # Inbound restoration (provider response → normalized) — fakes reused below
 # --------------------------------------------------------------------------- #
 
-class _FakeFunction:
-    def __init__(self, name, arguments):
-        self.name = name
-        self.arguments = arguments
-
-
-class _FakeToolCall:
-    def __init__(self, id, name, arguments):
-        self.id = id
-        self.function = _FakeFunction(name, arguments)
-
-
-class _FakeMessage:
-    def __init__(self, content, tool_calls):
-        self.content = content
-        self.tool_calls = tool_calls
+class _Item:
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
 
 
 class _FakeResponse:
+    """Responses-API shaped fake: optional text message, then function calls."""
+
     def __init__(self, content, tool_calls):
-        self.choices = [type("C", (), {"message": _FakeMessage(content, tool_calls)})()]
+        self.output = []
+        if content:
+            self.output.append(_Item(type="message", content=[_Item(type="output_text", text=content)]))
+        for call_id, name, arguments in tool_calls or []:
+            self.output.append(_Item(type="function_call", call_id=call_id, name=name, arguments=arguments))
 
 
 class _FakeHTTPResponse:
@@ -171,13 +173,12 @@ class TestInboundRestoration:
     def test_openai_tool_call_argument_restored(self, monkeypatch):
         from src.agent import list_tools
 
-        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-4o")
+        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
         fake = _FakeResponse(
             content="result is __UNICODE_GTE__ done",
-            tool_calls=[_FakeToolCall("c1", "edit_paragraph",
-                                      '{"new_text": "x __UNICODE_GTE__ y"}')],
+            tool_calls=[("c1", "edit_paragraph", '{"new_text": "x __UNICODE_GTE__ y"}')],
         )
-        monkeypatch.setattr(client._client.chat.completions, "create", lambda **kw: fake)
+        monkeypatch.setattr(client._client.responses, "create", lambda **kw: fake)
         resp = client.complete([Message.user("hi")], list_tools())
         assert resp.text == "result is ≥ done"
         assert resp.tool_calls[0].arguments["new_text"] == "x ≥ y"
@@ -203,6 +204,66 @@ class TestInboundRestoration:
 
 
 # --------------------------------------------------------------------------- #
+# Literal \uXXXX escapes written by the model (H11)
+# --------------------------------------------------------------------------- #
+
+class TestEscapeDecoding:
+    def test_pilot_case_restores_gte(self):
+        assert up.restore("aged \\u226518 years") == "aged ≥18 years"
+
+    def test_hex_digits_either_case(self):
+        assert up.restore("\\u2265 and \\u00B1 and \\u00b1") == "≥ and ± and ±"
+
+    def test_several_escapes_and_next_to_placeholder(self):
+        s = "\\u2265140 mmHg, \\u03b1 \\u2264 __UNICODE_GTE__0.05"
+        assert up.restore(s) == "≥140 mmHg, α ≤ ≥0.05"
+
+    def test_ascii_and_control_escapes_left_as_written(self):
+        assert up.decode_unicode_escapes("\\u0041 \\u0013 \\u009f") == "\\u0041 \\u0013 \\u009f"
+        assert up.restore("x \\u0013 y") == "x \\u0013 y"
+
+    def test_malformed_sequences_left_as_written(self):
+        for s in ("\\u22", "\\u22G5", "\\U2265", "u2265"):
+            assert up.decode_unicode_escapes(s) == s
+
+    def test_surrogate_pair_decodes_to_one_character(self):
+        assert up.decode_unicode_escapes("ok \\ud83d\\ude00") == "ok \U0001F600"
+
+    def test_lone_surrogate_left_as_written(self):
+        assert up.decode_unicode_escapes("a \\ud83d b") == "a \\ud83d b"
+        assert up.decode_unicode_escapes("a \\ude00 b") == "a \\ude00 b"
+
+    def test_plain_text_unchanged(self):
+        s = "path C:\\users and 高齢者 café"
+        assert up.decode_unicode_escapes(s) == s
+
+    def test_restore_arguments_decodes_nested(self):
+        obj = {"new_text": "n \\u2265 75", "items": ["\\u00b1 2", {"deep": "\\u2212 1"}], "n": 3}
+        assert up.restore_arguments(obj) == {
+            "new_text": "n ≥ 75", "items": ["± 2", {"deep": "− 1"}], "n": 3,
+        }
+
+    def test_ollama_tool_call_escape_decoded(self, monkeypatch):
+        from src.agent import list_tools
+
+        client = AgentLLMClient(provider="ollama", model="qwen3.5-9b-32k")
+        payload = {
+            "message": {
+                "content": "",
+                "tool_calls": [
+                    {"function": {"name": "edit_paragraph",
+                                  "arguments": {"para_id": "P1",
+                                                "new_text": "SBP \\u2265140 mmHg"}}}
+                ],
+            }
+        }
+        monkeypatch.setattr("src.agent.llm_tools.requests.post",
+                            lambda *a, **k: _FakeHTTPResponse(payload))
+        resp = client.complete([Message.user("hi")], list_tools())
+        assert resp.tool_calls[0].arguments["new_text"] == "SBP ≥140 mmHg"
+
+
+# --------------------------------------------------------------------------- #
 # End-to-end loop integration (real AgentLLMClient, mocked provider)
 # --------------------------------------------------------------------------- #
 
@@ -213,13 +274,13 @@ class TestLoopIntegration:
         model = parse_docx(TEST_DOCX)
         para_id = next(p.para_id for p in model.body.iter_paragraphs() if p.plain_text.strip())
 
-        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-4o")
+        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
 
         # The model only ever sees/echoes the placeholder — never a corruptible ≥.
         responses = [
             _FakeResponse(
                 content=None,
-                tool_calls=[_FakeToolCall(
+                tool_calls=[(
                     "c1", "edit_paragraph",
                     '{"para_id": "%s", "new_text": "Threshold __UNICODE_GTE__ 75 years.", '
                     '"track_changes": false}' % para_id,
@@ -234,7 +295,7 @@ class TestLoopIntegration:
             calls["n"] += 1
             return resp
 
-        monkeypatch.setattr(client._client.chat.completions, "create", fake_create)
+        monkeypatch.setattr(client._client.responses, "create", fake_create)
 
         loop = AgentLoop(client, model=model, workspace_root=None)
         result = loop.run("Set the age threshold.")
@@ -244,3 +305,88 @@ class TestLoopIntegration:
         text = model.get_paragraph(para_id).plain_text
         assert "≥ 75" in text
         assert "__UNICODE_GTE__" not in text
+
+
+# --------------------------------------------------------------------------- #
+# Tool results reach the model as placeholders, not \uXXXX escapes (H12)
+# --------------------------------------------------------------------------- #
+
+DASH_DOCX = TEST_DOCX.parent / "dash_family.docx"
+DASH_PARA = "7E000002"  # "Follow-up spanned 2018–2024 in all study arms."
+
+
+def _openai_loop_payloads(monkeypatch, tool_calls):
+    """Run the loop with scripted OpenAI tool calls; return the stored messages and each request's input."""
+    model = parse_docx(DASH_DOCX)
+    client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
+    responses = [_FakeResponse(content=None, tool_calls=tool_calls),
+                 _FakeResponse(content="Done.", tool_calls=None)]
+    requests_seen: list[list] = []
+
+    def fake_create(**kw):
+        requests_seen.append(kw["input"])
+        return responses[min(len(requests_seen) - 1, len(responses) - 1)]
+
+    monkeypatch.setattr(client._client.responses, "create", fake_create)
+    loop = AgentLoop(client, model=model, workspace_root=None)
+    result = loop.run("Read it.")
+    return result, requests_seen
+
+
+class TestToolResultsUsePlaceholders:
+    def test_openai_tool_result_has_placeholder_not_escape(self, monkeypatch):
+        result, requests_seen = _openai_loop_payloads(
+            monkeypatch, [("c1", "read_paragraph", '{"para_id": "%s"}' % DASH_PARA)])
+        assert result.status == "completed"
+        outputs = [i["output"] for i in requests_seen[1] if i.get("type") == "function_call_output"]
+        assert len(outputs) == 1
+        assert "2018__UNICODE_NDASH__2024" in outputs[0]
+        assert "\\u" not in outputs[0]
+
+    def test_stored_tool_message_keeps_real_character(self, monkeypatch):
+        result, _ = _openai_loop_payloads(
+            monkeypatch, [("c1", "read_paragraph", '{"para_id": "%s"}' % DASH_PARA)])
+        tool_messages = [m for m in result.messages if m.role == "tool"]
+        assert "2018\u20132024" in tool_messages[0].content
+
+    def test_ollama_tool_result_has_placeholder_not_escape(self, monkeypatch):
+        model = parse_docx(DASH_DOCX)
+        client = AgentLLMClient(provider="ollama", model="qwen3.5-9b-32k")
+        replies = [
+            {"message": {"content": "", "tool_calls": [
+                {"function": {"name": "read_paragraph", "arguments": {"para_id": DASH_PARA}}}]}},
+            {"message": {"content": "Done.", "tool_calls": []}},
+        ]
+        bodies: list[dict] = []
+
+        def fake_post(*a, **k):
+            bodies.append(k["json"])
+            return _FakeHTTPResponse(replies[min(len(bodies) - 1, 1)])
+
+        monkeypatch.setattr("src.agent.llm_tools.requests.post", fake_post)
+        result = AgentLoop(client, model=model, workspace_root=None).run("Read it.")
+        assert result.status == "completed"
+        tool_contents = [m["content"] for m in bodies[1]["messages"] if m["role"] == "tool"]
+        assert "2018__UNICODE_NDASH__2024" in tool_contents[0]
+        assert "\\u" not in tool_contents[0]
+
+    def test_tool_error_and_unknown_tool_keep_real_characters(self, monkeypatch):
+        result, requests_seen = _openai_loop_payloads(monkeypatch, [
+            ("c1", "read_paragraph", '{"para_id": "\u2265X"}'),
+            ("c2", "no_such_tool\u2265", "{}"),
+        ])
+        stored = [m.content for m in result.messages if m.role == "tool"]
+        assert "Paragraph not found: \u2265X" in stored[0]
+        assert "Unknown tool: no_such_tool\u2265" in stored[1]
+        outputs = [i["output"] for i in requests_seen[1] if i.get("type") == "function_call_output"]
+        assert all("\\u" not in o for o in outputs)
+        assert "__UNICODE_GTE__X" in outputs[0]
+
+    def test_openai_replay_of_tool_call_arguments_has_no_escape(self):
+        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
+        msg = Message.assistant("", [ToolCall(id="c1", name="add_comment_reply",
+                                              arguments={"thread_id": "1", "text": "高齢者 café ≥ 75"})])
+        _instructions, items = client._openai_input([msg])
+        raw = items[0]["arguments"]
+        assert "\\u" not in raw
+        assert "高齢者 café __UNICODE_GTE__ 75" in raw

@@ -157,14 +157,18 @@ def compute_diff(
         return DiffResult([DiffOp(DiffOperation.DELETE, original)], original, revised)
     
     # Tokenize both strings
-    original_tokens = tokenize_words(original)
-    revised_tokens = tokenize_words(revised)
+    original_tokens = _diff_tokens(original)
+    revised_tokens = _diff_tokens(revised)
     
-    # Use SequenceMatcher to find matching blocks
+    # Use SequenceMatcher to find matching blocks. Words are matched without their
+    # trailing whitespace, so a word whose spacing changes (e.g. the last word once
+    # text is appended after it) stays equal and only the spacing changes.
     # NOTE: autojunk=False is critical! With autojunk=True (default), SequenceMatcher
     # can severely underestimate similarity for scientific/technical text with repeated
     # patterns, causing most text to appear as changed when it's actually unchanged.
-    matcher = SequenceMatcher(None, original_tokens, revised_tokens, autojunk=False)
+    matcher = SequenceMatcher(
+        None, [t.rstrip() for t in original_tokens], [t.rstrip() for t in revised_tokens], autojunk=False
+    )
     
     operations = []
     
@@ -172,9 +176,8 @@ def compute_diff(
     # tag is 'replace', 'delete', 'insert', or 'equal'
     for tag, i1, i2, j1, j2 in matcher.get_opcodes():
         if tag == 'equal':
-            text = ''.join(original_tokens[i1:i2])
-            if text:
-                operations.append(DiffOp(DiffOperation.EQUAL, text))
+            for old, new in zip(original_tokens[i1:i2], revised_tokens[j1:j2]):
+                operations.extend(_equal_word_ops(old, new))
         elif tag == 'replace':
             # Delete old, insert new
             deleted_text = ''.join(original_tokens[i1:i2])
@@ -200,6 +203,39 @@ def compute_diff(
     operations = merge_adjacent_ops(operations)
     
     return DiffResult(operations, original, revised)
+
+
+_PLACEHOLDER_RE = re.compile(r'(\[(?:CITATION|TEXT_BOX)_\d+\])')
+
+
+def _diff_tokens(text: str) -> List[str]:
+    """``tokenize_words``, with each ``[CITATION_n]`` placeholder and ``[TEXT_BOX_n]`` marker its own token.
+
+    A citation joined to a word or punctuation ("word.[CITATION_1]",
+    "[CITATION_1].") then stays unchanged when only the joined text changes.
+    """
+    tokens = []
+    for token in tokenize_words(text):
+        pieces = [p for p in _PLACEHOLDER_RE.split(token) if p]
+        if len(pieces) > 1 and not pieces[-1].strip():
+            pieces[-2:] = [pieces[-2] + pieces[-1]]
+        tokens.extend(pieces)
+    return tokens
+
+
+def _equal_word_ops(old: str, new: str) -> List[DiffOp]:
+    """Ops for a word matched on both sides: the word is equal, differing trailing whitespace changes."""
+    word = old.rstrip()
+    old_ws, new_ws = old[len(word):], new[len(word):]
+    common = 0
+    while common < min(len(old_ws), len(new_ws)) and old_ws[common] == new_ws[common]:
+        common += 1
+    ops = [DiffOp(DiffOperation.EQUAL, word + old_ws[:common])]
+    if old_ws[common:]:
+        ops.append(DiffOp(DiffOperation.DELETE, old_ws[common:]))
+    if new_ws[common:]:
+        ops.append(DiffOp(DiffOperation.INSERT, new_ws[common:]))
+    return ops
 
 
 def _merge_whitespace_changes(operations: List[DiffOp]) -> List[DiffOp]:

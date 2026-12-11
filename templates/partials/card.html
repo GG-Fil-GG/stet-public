@@ -474,7 +474,7 @@
                       hx-target="#card-{{ thread.thread_id }}"
                       hx-swap="outerHTML"
                       hx-indicator="#chat-loading-{{ thread.thread_id }}"
-                      hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-5-mini', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
+                      hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-6.2-sol', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
                       class="flex space-x-2"
                       id="chat-form-{{ thread.thread_id }}">
                     <textarea id="chat-input-{{ thread.thread_id }}"
@@ -516,7 +516,7 @@
                         hx-target="#card-{{ thread.thread_id }}"
                         hx-swap="outerHTML"
                         hx-indicator="#loading-overlay"
-                        hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-5-mini', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
+                        hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-6.2-sol', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
                         class="px-4 py-1.5 bg-blue-600 text-white text-sm font-medium rounded hover:bg-blue-700 transition">
                     🤖 Generate Suggestion
                 </button>
@@ -547,7 +547,7 @@
                     hx-target="#card-{{ thread.thread_id }}"
                     hx-swap="outerHTML"
                     hx-indicator="#loading-overlay"
-                    hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-5-mini', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
+                    hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-6.2-sol', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
                     class="px-4 py-1.5 bg-blue-500 text-white text-sm font-medium rounded hover:bg-blue-600 transition">
                 🔄 Regenerate
             </button>
@@ -564,7 +564,7 @@
                     hx-target="#card-{{ thread.thread_id }}"
                     hx-swap="outerHTML"
                     hx-indicator="#loading-overlay"
-                    hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-5-mini', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
+                    hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-6.2-sol', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
                     class="px-4 py-1.5 bg-gray-200 text-gray-700 text-sm font-medium rounded hover:bg-gray-300 transition">
                 Undo & Regenerate
             </button>
@@ -575,7 +575,7 @@
                     hx-target="#card-{{ thread.thread_id }}"
                     hx-swap="outerHTML"
                     hx-indicator="#loading-overlay"
-                    hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-5-mini', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
+                    hx-vals="js:{provider: localStorage.getItem('llm_provider') || 'openai', model: (localStorage.getItem('llm_provider') === 'ollama' ? localStorage.getItem('ollama_model') : localStorage.getItem('openai_model')) || 'gpt-6.2-sol', api_key: localStorage.getItem('openai_api_key') || '', ollama_url: localStorage.getItem('ollama_url') || ''}"
                     class="px-4 py-1.5 bg-blue-500 text-white text-sm font-medium rounded hover:bg-blue-600 transition">
                 Generate Instead
             </button>

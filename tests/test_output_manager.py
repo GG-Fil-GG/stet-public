@@ -16,9 +16,9 @@ from src.output_manager import (
 
 class TestSanitizeFilename:
     def test_strips_date_prefix_and_draft_suffix(self):
-        name = "251208_Example Study PMS Final analysis_4th draft.docx"
+        name = "251208_GSK_Botox OABNB PMS Final analysis_4th draft.docx"
         slug = sanitize_filename(name)
-        assert slug == "example_study_pms_final_analysis_4th"
+        assert slug == "gsk_botox_oabnb_pms_final_analysis_4th"
 
     def test_truncates_long_names_at_word_boundary(self):
         long_name = "very_long_document_name_with_many_words_in_it.docx"

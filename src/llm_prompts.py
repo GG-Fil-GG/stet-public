@@ -413,8 +413,8 @@ explain this in your response and copy the original text unchanged to revised_te
 CITATION RULES (critical):
 - Existing citations appear as [CITATION_0], [CITATION_1], etc. These are internal placeholders - preserve them EXACTLY as written in the revised_text
 - DO NOT create new placeholders like [CITATION_2], [CITATION_X], [REF_X], etc. - this format is reserved for existing citations only
-- If you need to ADD a new citation (e.g., for Lee et al.), write it in author-year format: (Lee 2023) or (Lee et al. 2023)
-- Example of CORRECT usage in revised_text: "...consistent with previous reports [CITATION_1] and recent findings (Lee 2023)."
+- If you need to ADD a new citation (e.g., for Freeman et al.), write it in author-year format: (Freeman 2023) or (Freeman et al. 2023)
+- Example of CORRECT usage in revised_text: "...consistent with previous reports [CITATION_1] and recent findings (Freeman 2023)."
 - Example of WRONG usage: "...consistent with previous reports [CITATION_1] [CITATION_2]." (DO NOT invent new bracketed placeholders)
 
 IMPORTANT - In your "response" to the reviewer:
@@ -429,7 +429,12 @@ IMPORTANT - In your "response" to the reviewer:
 CITATION RULES:
 - Do NOT use placeholder syntax like [CITATION_X], [REF_X], or [1] in your revision or response
 - If you want to add a citation, write it in author-year format: (Author Year) or (Author et al. Year)
-- Example: "These findings are consistent with prior work (Lee 2023)."
+- Example: "These findings are consistent with prior work (Freeman 2023)."
+"""
+        if '[TEXT_BOX_' in paragraph_with_markers:
+            citation_instruction += """
+TEXT BOX RULES:
+- [TEXT_BOX_1], [TEXT_BOX_2], etc. mark where a text box sits. Keep each marker EXACTLY where it is in the revised_text; never mention it in your response.
 """
         
         # Use custom instructions if provided, otherwise use defaults

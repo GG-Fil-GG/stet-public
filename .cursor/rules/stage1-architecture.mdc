@@ -1,0 +1,19 @@
+---
+description: Architectural invariants for Stet (Stage 1 onwards)
+globs: src/**/*.py
+alwaysApply: false
+---
+
+# Architecture invariants
+
+These rules were set for Stage 1 and still apply in later stages unless a stage plan explicitly changes one. See `docs/agentic_stet_roadmap.md` and the active stage plan.
+
+- **Manuscript changes go only through Stet's tools and the serializer** (roadmap, 2026-11-26). Do not add a path where the agent runs its own code against a `.docx`.
+
+- **DocumentModel is the single source of truth for document state.** All mutations must go through `DocumentModel.apply_edit()` or other public `DocumentModel` methods. Never bypass it to update paragraph text, comments, or revisions directly.
+- **No raw XML manipulation outside `src/document_model/serializer*.py`.** Routes, tools, and the agent loop must not construct or rewrite OOXML strings. If a new XML capability is needed, add it to the serializer.
+- **New dependencies require explicit project-owner approval.** Do not add packages to `requirements.txt` or import unlisted libraries without prior sign-off in the active milestone spec.
+- **Route handlers do not reach into other route handlers' internals.** Share state via `src/routes/state.py` or a new clearly-scoped shared module. Do not import private helpers across route files.
+- **The legacy card UI is the regression baseline** (set for Stage 1; kept until an approved spec retires it). Changes that break it are not acceptable. Since the M9c route flip (after pilot sign-off) it lives at `/legacy` and `/` redirects to `/workspace`; its API routes remain at the root. New work lives at `/workspace` and `/api/workspace/...`.
+- **All new public functions and methods must have type hints.** This applies to `src/` and to any agent tool registered in the tool registry.
+- If you find an architectural issue while implementing the active spec, **report it in the milestone report** — do not fix it without approval.

@@ -92,6 +92,22 @@ def temp_dir():
 # =============================================================================
 
 @pytest.fixture(autouse=True)
+def saved_ids_in_word_range(monkeypatch):
+    """Every file a test saves has comment and new paragraph ids in Word's range (H18)."""
+    from src.document_model.serializer import DocumentSerializer
+    from tests.docx_structure import out_of_range_ids
+
+    original = DocumentSerializer.serialize
+
+    def checked(self, model, output_path, *args, **kwargs):
+        original(self, model, output_path, *args, **kwargs)
+        problems = out_of_range_ids(output_path, model.source_path)
+        assert not problems, f"ids outside Word's range: {problems}"
+
+    monkeypatch.setattr(DocumentSerializer, "serialize", checked)
+
+
+@pytest.fixture(autouse=True)
 def clean_sessions():
     """Clear in-memory sessions before and after each test."""
     sessions.clear()

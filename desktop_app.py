@@ -106,6 +106,11 @@ class Api:
         except Exception:
             return None
 
+    def open_page_view(self, path: str) -> bool:
+        """Open a page-view PDF (Stage 3 M3) in the system's PDF viewer."""
+        from src.workspace.page_view import open_in_default_viewer
+        return open_in_default_viewer(path)
+
 
 # =============================================================================
 # License validation (beta period)
@@ -120,11 +125,10 @@ def _check_system_requirements():
     """Verify system meets requirements for this build."""
     if not _is_frozen():
         return True  # Development mode - no restrictions
-    
-    # Build parameters (obfuscated)
-    _p = [0x7EA, 0x5, 0x1]  # 2026, 5, 1 in hex
-    _t = datetime.date(_p[0], _p[1], _p[2])
-    return datetime.date.today() <= _t
+
+    # Expiry is set per build (STET_EXPIRES when running Stet.spec); none by default.
+    from src.build_info import is_expired
+    return not is_expired(sys._MEIPASS, datetime.date.today())
 
 
 def _get_splash_html():
@@ -321,8 +325,9 @@ def load_and_start_server(window, port: int):
         
         # Wait for server to be ready
         if wait_for_server(port, timeout=30.0):
-            # Navigate to the app
-            window.load_url(f"http://127.0.0.1:{port}")
+            # Navigate straight to the workspace ("/" redirects there; the legacy
+            # card UI is at "/legacy").
+            window.load_url(f"http://127.0.0.1:{port}/workspace")
         else:
             # Show error in the window
             window.load_html("""

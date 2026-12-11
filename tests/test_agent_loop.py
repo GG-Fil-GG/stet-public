@@ -353,6 +353,68 @@ class TestLiveSteps:
         assert [s.tool_name for s in live] == ["list_comments"]
 
 
+class RecordingLock:
+    """Context manager that records enter/exit so tests can see what ran inside it."""
+
+    def __init__(self, events):
+        self.events = events
+        self.held = False
+
+    def __enter__(self):
+        self.held = True
+        self.events.append("lock")
+
+    def __exit__(self, *exc):
+        self.held = False
+        self.events.append("unlock")
+        return False
+
+
+class TestToolLock:
+    """H2: tools run inside ``tool_lock``; the LLM call never does."""
+
+    def test_tools_run_inside_lock_llm_calls_outside(self):
+        model = _model()
+        events: list = []
+        lock = RecordingLock(events)
+
+        class Client(MockLLMClient):
+            def complete(self, messages, tools):
+                events.append("llm-locked" if lock.held else "llm")
+                return super().complete(messages, tools)
+
+        client = Client([
+            _resp(
+                "",
+                _call("list_comments", comment_filter="open"),
+                _call("list_comments", comment_filter="all"),
+            ),
+            _resp("Done."),
+        ])
+        loop = AgentLoop(client, model=model, workspace_root=None, tool_lock=lock)
+        result = loop.run("list comments")
+        assert result.status == "completed"
+        assert events == ["llm", "lock", "unlock", "lock", "unlock", "llm"]
+
+    def test_resume_confirmed_write_runs_inside_lock(self, temp_dir):
+        model = _model()
+        (temp_dir / "out.docx").write_bytes(b"old")
+        events: list = []
+        client = MockLLMClient([
+            _resp("", _call("export_document", path="out.docx")),
+            _resp("Saved."),
+        ])
+        loop = AgentLoop(client, model=model, workspace_root=temp_dir, tool_lock=RecordingLock(events))
+        paused = loop.run("save the document")
+        events.clear()
+        loop.resume(paused.pending_confirmation, confirmed=True, history=paused.messages)
+        assert events == ["lock", "unlock"]
+
+    def test_default_is_no_lock(self):
+        loop = AgentLoop(MockLLMClient([_resp("Done.")]), model=_model())
+        assert loop.run("hi").status == "completed"
+
+
 class TestPerStepLogging:
     def test_each_step_logs_tools_and_final_answer(self, caplog):
         model = _model()

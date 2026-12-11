@@ -4,6 +4,7 @@ Core Document Model data structures.
 DocumentModel is the single source of truth for document state.
 """
 
+import logging
 from dataclasses import dataclass, field
 from datetime import datetime
 from pathlib import Path
@@ -13,7 +14,9 @@ from .paragraph import Paragraph, Run
 from .comments import CommentStore, Comment
 from .revisions import RevisionStore
 from .edits import DocumentEdit, EditType
-from .utils import generate_valid_para_id, generate_hex_id
+from .utils import generate_valid_para_id, generate_text_id
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from .paragraph import RunFormatting
@@ -24,15 +27,74 @@ BodyElement = Union[Paragraph, 'Table']
 
 
 @dataclass
+class TableCell:
+    """A table cell: the paragraphs directly in the cell, in order (Stage 3 M4).
+
+    M5: ``grid_col`` is the cell's first grid column (0-based; -1 until placed),
+    ``span`` the grid columns it covers (``w:gridSpan``) and ``v_merge`` its
+    vertical merge (``w:vMerge``): None, "restart" or "continue".
+    """
+    paragraphs: List[Paragraph] = field(default_factory=list)
+    grid_col: int = -1
+    span: int = 1
+    v_merge: Optional[str] = None
+
+    @property
+    def text(self) -> str:
+        """The cell's paragraphs' display text joined with a space."""
+        return ' '.join(t for t in (p.raw_text for p in self.paragraphs) if t)
+
+    @property
+    def para_id(self) -> str:
+        """The first paragraph's id (the cell's id in the legacy card UI and row views)."""
+        return self.paragraphs[0].para_id if self.paragraphs else ''
+
+    def to_dict(self) -> Dict[str, Any]:
+        return {
+            'paragraphs': [p.to_dict() for p in self.paragraphs],
+            'grid_col': self.grid_col,
+            'span': self.span,
+            'v_merge': self.v_merge,
+        }
+
+    @classmethod
+    def from_dict(cls, data: Dict[str, Any]) -> 'TableCell':
+        if 'paragraphs' in data:
+            return cls(
+                paragraphs=[Paragraph.from_dict(p) for p in data['paragraphs']],
+                grid_col=data.get('grid_col', -1),
+                span=data.get('span', 1),
+                v_merge=data.get('v_merge'),
+            )
+        # Before M4 a cell was saved as a single paragraph.
+        return cls(paragraphs=[Paragraph.from_dict(data)])
+
+
+@dataclass
 class Table:
     """
-    A table in the document.
-    
-    Tables contain rows, which contain cells, which contain paragraphs.
-    This is a simplified representation - full table support will be added later.
+    A table in the document: rows of cells, each cell holding its paragraphs.
+
+    M5: ``row_changes`` holds each row's pending tracked insertion or deletion
+    (``{"kind", "id", "author", "date"}`` or None), ``header_rows`` the
+    0-based rows repeated as a header (``w:tblHeader``), and ``grid_width``
+    the number of grid columns (``w:tblGrid``, widened to fit every row).
     """
-    rows: List[List[Paragraph]] = field(default_factory=list)  # rows × cells × paragraphs
+    rows: List[List[TableCell]] = field(default_factory=list)
     index: int = 0  # Position in body.elements
+    row_changes: List[Optional[Dict[str, str]]] = field(default_factory=list)
+    header_rows: List[int] = field(default_factory=list)
+    grid_width: int = 0
+
+    def __post_init__(self) -> None:
+        for row in self.rows:
+            if any(cell.grid_col < 0 for cell in row):
+                for col, cell in enumerate(row):
+                    cell.grid_col, cell.span, cell.v_merge = col, 1, None
+        if len(self.row_changes) < len(self.rows):
+            self.row_changes = self.row_changes + [None] * (len(self.rows) - len(self.row_changes))
+        extent = max((cell.grid_col + cell.span for row in self.rows for cell in row), default=0)
+        self.grid_width = max(self.grid_width, extent)
     
     @property
     def row_count(self) -> int:
@@ -43,18 +105,34 @@ class Table:
     def col_count(self) -> int:
         """Number of columns (based on first row)."""
         return len(self.rows[0]) if self.rows else 0
+
+    def cell_at(self, row: int, grid_col: int) -> Optional[TableCell]:
+        """The cell of row ``row`` covering grid column ``grid_col``, or None."""
+        for cell in self.rows[row]:
+            if cell.grid_col <= grid_col < cell.grid_col + cell.span:
+                return cell
+        return None
     
-    def get_cell(self, row: int, col: int) -> Optional[Paragraph]:
-        """Get the paragraph in a specific cell."""
+    def get_cell(self, row: int, col: int) -> Optional[TableCell]:
+        """Get a specific cell."""
         if 0 <= row < len(self.rows) and 0 <= col < len(self.rows[row]):
             return self.rows[row][col]
         return None
     
     def iter_paragraphs(self) -> Iterator[Paragraph]:
-        """Iterate over all paragraphs in the table."""
+        """Iterate over all paragraphs in the table, cell by cell."""
         for row in self.rows:
             for cell in row:
-                yield cell
+                yield from cell.paragraphs
+
+    def locate(self, para_id: str) -> Optional[tuple]:
+        """``(row, column, paragraph)`` indexes (0-based) of a paragraph in this table, or None."""
+        for r, row in enumerate(self.rows):
+            for c, cell in enumerate(row):
+                for p, para in enumerate(cell.paragraphs):
+                    if para.para_id == para_id:
+                        return r, c, p
+        return None
     
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dictionary."""
@@ -62,14 +140,20 @@ class Table:
             'type': 'table',
             'rows': [[cell.to_dict() for cell in row] for row in self.rows],
             'index': self.index,
+            'row_changes': self.row_changes,
+            'header_rows': self.header_rows,
+            'grid_width': self.grid_width,
         }
     
     @classmethod
     def from_dict(cls, data: Dict[str, Any]) -> 'Table':
-        """Deserialize from dictionary."""
+        """Deserialize from dictionary (also the pre-M4 one-paragraph-per-cell and pre-M5 shapes)."""
         return cls(
-            rows=[[Paragraph.from_dict(cell) for cell in row] for row in data.get('rows', [])],
+            rows=[[TableCell.from_dict(cell) for cell in row] for row in data.get('rows', [])],
             index=data.get('index', 0),
+            row_changes=list(data.get('row_changes', [])),
+            header_rows=list(data.get('header_rows', [])),
+            grid_width=data.get('grid_width', 0),
         )
 
 
@@ -381,6 +465,19 @@ class DocumentModel:
     # State tracking
     is_dirty: bool = False  # Has unsaved changes
     _plain_edited_para_ids: Set[str] = field(default_factory=set)
+    # H5: para_id -> [(action, change ids)] of existing tracked changes resolved
+    # this session, replayed on the source paragraph before it is saved.
+    _resolved_changes: Dict[str, List[tuple]] = field(default_factory=dict)
+    # H9: para_id -> tracked? for paragraphs removed by DELETE_PARAGRAPH; the
+    # serializer deletes exactly these (paragraphs the model never held are untouched).
+    _deleted_para_ids: Dict[str, bool] = field(default_factory=dict)
+    # H14: para_id -> (tracked?, paragraph it was added next to) for paragraphs
+    # added by INSERT_PARAGRAPH; the serializer copies that paragraph's properties
+    # and writes the untracked ones without revision markup.
+    _inserted_para_ids: Dict[str, tuple] = field(default_factory=dict)
+    # H9: table cells the agent cannot edit; since H16 only those recorded in
+    # snapshots and checkpoints saved before Stage 3 M4.
+    _complex_cell_para_ids: Set[str] = field(default_factory=set)
     
     def get_paragraph(self, para_id: str) -> Optional[Paragraph]:
         """Get a paragraph by its para_id."""
@@ -447,8 +544,13 @@ class DocumentModel:
                 )
         
         elif edit.edit_type == EditType.REPLACE:
-            deleted_text = paragraph.delete_text(edit.start_offset, edit.end_offset)
-            paragraph.insert_text(edit.start_offset, edit.text, edit.formatting)
+            if (paragraph.has_revision_runs() or paragraph.field_codes) and edit.formatting is None:
+                deleted_text = paragraph.replace_text_keeping_revisions(
+                    edit.start_offset, edit.end_offset, edit.text
+                )
+            else:
+                deleted_text = paragraph.delete_text(edit.start_offset, edit.end_offset)
+                paragraph.insert_text(edit.start_offset, edit.text, edit.formatting)
             if edit.track_change:
                 self.revisions.add_deletion(
                     para_id=edit.para_id,
@@ -531,7 +633,197 @@ class DocumentModel:
                 # Only shift end_offset if it's after the edit position
                 if anchor.end_offset > position:
                     anchor.end_offset = max(0, anchor.end_offset + offset)
-    
+
+    def source_paragraph_xml(self, para_id: str) -> Optional[str]:
+        """The paragraph's ``<w:p>`` from the source file, with this session's resolutions applied."""
+        if self.source_path is None or not Path(self.source_path).exists():
+            return None
+        from .serializer import _read_source_document_xml
+        from .serializer_common import find_paragraph
+        from .tracked_changes import change_filter, resolve_paragraph_xml
+
+        match = find_paragraph(_read_source_document_xml(Path(self.source_path)), para_id)
+        if not match:
+            return None
+        xml = match.group(0)
+        for action, ids in self._resolved_changes.get(para_id, []):
+            xml = resolve_paragraph_xml(xml, action, change_filter(change_ids=set(ids))).xml
+        return xml
+
+    def existing_tracked_changes(self, para_id: str) -> List[Dict[str, str]]:
+        """Tracked changes the paragraph brought from its source file and still carries (H5).
+
+        ``{change_id, kind, author, date, text}`` per change. Insertions and
+        deletions come from the current runs (so a Stet edit that removed an
+        inserted word is reflected); formatting and paragraph-property changes
+        from the source XML. Stet's in-session changes are not included.
+        """
+        from .paragraph import RevisionType
+        from .tracked_changes import list_tracked_changes
+
+        para = self.get_paragraph(para_id)
+        if para is None:
+            return []
+        run_changes: Dict[tuple, Dict[str, str]] = {}
+        for run in para.runs:
+            if run.revision_type not in (RevisionType.INSERTION, RevisionType.DELETION):
+                continue
+            kind = 'insertion' if run.revision_type == RevisionType.INSERTION else 'deletion'
+            key = (kind, run.revision_id or '')
+            if key in run_changes:
+                run_changes[key]['text'] += run.text
+            else:
+                run_changes[key] = {
+                    'change_id': run.revision_id or '', 'kind': kind,
+                    'author': run.revision_author or '', 'date': run.revision_date or '',
+                    'text': run.text,
+                }
+        source = self.source_paragraph_xml(para_id)
+        if source is None:
+            return list(run_changes.values())
+        # Table-cell paragraphs are parsed as one plain run: list from the source
+        # unless an edit this session may have changed them.
+        from_source = not run_changes and not self._edited_this_session(para_id)
+        changes = []
+        for change in list_tracked_changes(source):
+            key = (change['kind'], change['change_id'])
+            if change['kind'] in ('insertion', 'deletion'):
+                if key in run_changes:
+                    changes.append(run_changes.pop(key))
+                elif from_source:
+                    changes.append(change)
+            else:
+                changes.append(change)
+        return changes + list(run_changes.values())
+
+    def resolve_tracked_changes(
+        self,
+        action: str,
+        para_ids: Optional[List[str]] = None,
+        authors: Optional[List[str]] = None,
+        change_ids: Optional[List[str]] = None,
+    ) -> Dict[str, Any]:
+        """Accept or reject existing tracked changes, untracked (H5).
+
+        ``para_ids=None`` covers every paragraph; ``authors`` / ``change_ids``
+        narrow the set. Runs and comment anchors are updated now; the saved file
+        gets the same resolution on the source paragraph before any Stet edit to
+        it is diffed. Returns ``{"resolved", "by_kind", "skipped", "para_ids"}``.
+        """
+        from .paragraph import RevisionType
+        from .tracked_changes import (
+            NOT_EDITABLE_REASON, change_filter, changes_outside_paragraphs, resolve_paragraph_xml, visible_text,
+        )
+
+        wanted = change_filter(
+            change_ids=set(change_ids) if change_ids is not None else None,
+            authors=set(authors) if authors is not None else None,
+        )
+        targets = (
+            list(self.body.iter_paragraphs()) if para_ids is None
+            else [p for p in (self.get_paragraph(pid) for pid in para_ids) if p is not None]
+        )
+        resolved_count = 0
+        by_kind: Dict[str, int] = {}
+        skipped: List[Dict[str, str]] = []
+        changed: List[str] = []
+        for para in [p for p in targets if p.para_id in self._complex_cell_para_ids]:
+            source = self.source_paragraph_xml(para.para_id)
+            if source is not None:
+                skipped.extend(
+                    {'change_id': c['change_id'], 'reason': NOT_EDITABLE_REASON, 'para_id': para.para_id}
+                    for c in changes_outside_paragraphs(source, set(), wanted) if c['para_id'] == para.para_id
+                )
+        targets = [p for p in targets if p.para_id not in self._complex_cell_para_ids]
+        for para in targets:
+            source = self.source_paragraph_xml(para.para_id)
+            if source is None:
+                continue
+            result = resolve_paragraph_xml(source, action, wanted)
+            skipped.extend({**s, 'para_id': para.para_id} for s in result.skipped)
+            if not result.resolved:
+                continue
+            self._resolved_changes.setdefault(para.para_id, []).append(
+                (action, [c['change_id'] for c in result.resolved])
+            )
+            for change in result.resolved:
+                by_kind[change['kind']] = by_kind.get(change['kind'], 0) + 1
+            resolved_count += len(result.resolved)
+            changed.append(para.para_id)
+
+            before = para.plain_text
+            had_revision_runs = para.has_revision_runs()
+            kept: List[Run] = []
+            for run in para.runs:
+                if run.revision_type in (RevisionType.INSERTION, RevisionType.DELETION):
+                    if run.revision_id in result.removed_ids:
+                        continue
+                    if run.revision_id in result.unwrapped_ids:
+                        run.revision_type = None
+                        run.revision_id = run.revision_author = run.revision_date = None
+                kept.append(run)
+            para.runs = kept
+            para.recalculate_run_offsets()
+            if not had_revision_runs:
+                self._apply_source_text_change(para, visible_text(source), visible_text(result.xml))
+            after = para.plain_text
+            if before != after:
+                self._carry_resolution(para.para_id, before, after)
+        if para_ids is None and self.source_path is not None and Path(self.source_path).exists():
+            from .serializer import _read_source_document_xml
+
+            model_ids = {p.para_id for p in self.body.iter_paragraphs()}
+            skipped.extend(
+                {'change_id': c['change_id'], 'reason': NOT_EDITABLE_REASON, 'para_id': c['para_id']}
+                for c in changes_outside_paragraphs(
+                    _read_source_document_xml(Path(self.source_path)), model_ids, wanted
+                )
+            )
+        if resolved_count:
+            self.is_dirty = True
+            self.modified_at = datetime.now()
+        return {'resolved': resolved_count, 'by_kind': by_kind, 'skipped': skipped, 'para_ids': changed}
+
+    def _edited_this_session(self, para_id: str) -> bool:
+        return para_id in self._plain_edited_para_ids or any(
+            r.is_pending for r in self.revisions.get_revisions_in_paragraph(para_id)
+        )
+
+    def _apply_source_text_change(self, para: Paragraph, source_before: str, source_after: str) -> None:
+        """Carry a resolution's text change into a paragraph whose runs hold no revision info (table cells)."""
+        import difflib
+
+        if source_before == source_after:
+            return
+        if para.field_codes:
+            logger.warning("Paragraph %s: resolution not reflected in its text (field codes, no revision runs)", para.para_id)
+            return
+        ops = [
+            op for op in difflib.SequenceMatcher(None, source_before, source_after, autojunk=False).get_opcodes()
+            if op[0] != 'equal'
+        ]
+        current = para.plain_text
+        target = _carry_text_change(current, source_before, source_after, ops)
+        for tag, i1, i2, j1, j2 in reversed(difflib.SequenceMatcher(None, current, target, autojunk=False).get_opcodes()):
+            if tag in ('delete', 'replace'):
+                para.delete_text(i1, i2)
+            if tag in ('insert', 'replace'):
+                para.insert_text(i1, target[j1:j2])
+
+    def _carry_resolution(self, para_id: str, before: str, after: str) -> None:
+        """Shift comment anchors and Stet's pending baselines for a resolution's text change."""
+        import difflib
+
+        ops = [
+            op for op in difflib.SequenceMatcher(None, before, after, autojunk=False).get_opcodes()
+            if op[0] != 'equal'
+        ]
+        for _tag, i1, i2, j1, j2 in reversed(ops):
+            self._adjust_anchors(para_id, i1, (j2 - j1) - (i2 - i1))
+        for revision in self.revisions.get_revisions_in_paragraph(para_id):
+            if revision.is_pending and revision.text:
+                revision.text = _carry_text_change(revision.text, before, after, ops)
+
     def _apply_insert_paragraph(self, edit: DocumentEdit) -> bool:
         """
         Apply an INSERT_PARAGRAPH edit.
@@ -553,8 +845,8 @@ class DocumentModel:
         if not new_para_id:
             new_para_id = generate_valid_para_id(existing_para_ids)
         
-        # Generate text_id (always generated, no constraint on first char)
-        new_text_id = generate_hex_id(existing_text_ids)
+        # Generate text_id (below 0x80000000, H18)
+        new_text_id = generate_text_id(existing_text_ids)
         
         # Create the new paragraph
         new_paragraph = Paragraph(
@@ -584,6 +876,7 @@ class DocumentModel:
         
         # Insert the paragraph
         self.body.insert_element_at(insert_index, new_paragraph)
+        self._inserted_para_ids[new_para_id] = (bool(edit.track_change), edit.after_para_id or edit.before_para_id)
         
         # Track the change if requested
         if edit.track_change:
@@ -630,6 +923,7 @@ class DocumentModel:
         removed = self.body.remove_element(edit.para_id)
         if not removed:
             return False
+        self._deleted_para_ids[edit.para_id] = bool(edit.track_change)
         
         # Track the change if requested
         if edit.track_change:
@@ -780,7 +1074,7 @@ class DocumentModel:
         existing_para_ids = set(p.para_id for p in self.body.iter_paragraphs())
         existing_text_ids = set()  # text_ids are not easily accessible, generate fresh
         new_para_id = generate_valid_para_id(existing_para_ids)
-        new_text_id = generate_hex_id(existing_text_ids)
+        new_text_id = generate_text_id(existing_text_ids)
         
         # Migrate anchors BEFORE modifying paragraphs
         self._migrate_anchors_for_split_paragraph(para_id, split_position, new_para_id)
@@ -1197,6 +1491,15 @@ class DocumentModel:
             'styles': self.styles.to_dict(),
             'properties': self.properties.to_dict(),
             'is_dirty': self.is_dirty,
+            'resolved_changes': {
+                pid: [[action, list(ids)] for action, ids in entries]
+                for pid, entries in self._resolved_changes.items()
+            },
+            'plain_edited_para_ids': sorted(self._plain_edited_para_ids),
+            'stet_edited_threads': sorted(getattr(self, '_stet_edited_threads', None) or ()),
+            'deleted_para_ids': dict(self._deleted_para_ids),
+            'inserted_para_ids': {pid: list(entry) for pid, entry in self._inserted_para_ids.items()},
+            'complex_cell_para_ids': sorted(self._complex_cell_para_ids),
         }
     
     @classmethod
@@ -1231,4 +1534,43 @@ class DocumentModel:
             properties=DocumentProperties.from_dict(data.get('properties', {})),
             is_dirty=data.get('is_dirty', False),
         )
+        model._resolved_changes = {
+            pid: [(action, list(ids)) for action, ids in entries]
+            for pid, entries in data.get('resolved_changes', {}).items()
+        }
+        model._plain_edited_para_ids = set(data.get('plain_edited_para_ids', []))
+        threads = data.get('stet_edited_threads', [])
+        if threads:
+            model._stet_edited_threads = set(threads)
+        model._deleted_para_ids = {
+            pid: bool(tracked) for pid, tracked in data.get('deleted_para_ids', {}).items()
+        }
+        model._inserted_para_ids = {
+            pid: (bool(tracked), source) for pid, (tracked, source) in data.get('inserted_para_ids', {}).items()
+        }
+        model._complex_cell_para_ids = set(data.get('complex_cell_para_ids', []))
         return model
+
+
+def _carry_text_change(base: str, before: str, after: str, ops: List[tuple]) -> str:
+    """Apply the ``before`` -> ``after`` edit ``ops`` to ``base`` wherever ``base`` agrees with ``before``.
+
+    Agreement ignores whitespace differences: table-cell text joins its pieces with spaces.
+    """
+    import difflib
+
+    blocks = difflib.SequenceMatcher(None, before, base, autojunk=False).get_matching_blocks()
+
+    def to_base(i: int) -> Optional[int]:
+        for a, b, size in blocks:
+            if a <= i <= a + size and size:
+                return b + (i - a)
+        return None
+
+    out = base
+    for _tag, i1, i2, j1, j2 in reversed(ops):
+        b1, b2 = to_base(i1), to_base(i2)
+        if b1 is None or b2 is None or base[b1:b2].split() != before[i1:i2].split():
+            continue
+        out = out[:b1] + after[j1:j2] + out[b2:]
+    return out

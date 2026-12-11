@@ -20,9 +20,9 @@ USER_OBSERVATIONS = {
 }
 
 def main():
-    output_dir = Path(__file__).parent.parent / "output" / "example_manuscript"
-    orig_docx = output_dir / "example_manuscript.docx"
-    export_docx = output_dir / "example_manuscript_with_replies.docx"
+    output_dir = Path(__file__).parent.parent / "output" / "landiolol_sepsis_pms_ora_1st_draft"
+    orig_docx = output_dir / "250731_Landiolol Sepsis PMS ORA_1st draft_20250821ONO.docx"
+    export_docx = output_dir / "250731_Landiolol Sepsis PMS ORA_1st draft_20250821ONO_with_replies.docx"
     
     # ===== COLLECT ALL DATA FROM ORIGINAL DOCUMENT =====
     with zipfile.ZipFile(orig_docx, 'r') as z:

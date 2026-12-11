@@ -181,7 +181,7 @@ class TestReadParagraph:
         assert result["para_id"] == para_id
         assert result["text"]
         assert set(result["formatting_summary"]) == {
-            "bold", "italic", "underline", "superscript", "subscript"
+            "bold", "italic", "underline", "superscript", "subscript", "highlight"
         }
         assert isinstance(result["comment_ids"], list)
 
@@ -248,6 +248,63 @@ class TestAddCommentReply:
         with pytest.raises(ToolError) as exc:
             tools.add_comment_reply(_model(), "no_such_thread", "hi")
         assert exc.value.code == "not_found"
+
+
+class TestReplyEditLinkage:
+    """H4: replies report whether their thread has an actual edit; no-op edits say so."""
+
+    @staticmethod
+    def _thread_and_para(model):
+        for thread in model.comments.threads.values():
+            if thread.root.anchor:
+                return thread.thread_id, thread.root.anchor.para_id
+        raise AssertionError("No anchored thread in fixture")
+
+    def test_reply_without_edit_flags_reply_only(self):
+        model = _model()
+        thread_id, _ = self._thread_and_para(model)
+        result = tools.add_comment_reply(model, thread_id, "MW response: Changed it.")
+        assert result["thread_edited"] is False
+        assert "No edit has been made" in result["note"]
+
+    def test_reply_after_linked_edit_elsewhere(self):
+        model = _model()
+        thread_id, anchor_para = self._thread_and_para(model)
+        other = next(
+            p.para_id for p in model.body.iter_paragraphs()
+            if p.para_id != anchor_para and p.plain_text.strip()
+        )
+        tools.edit_paragraph(model, other, "A linked rewrite.", addresses_thread_id=thread_id)
+        result = tools.add_comment_reply(model, thread_id, "MW response: Done.")
+        assert result["thread_edited"] is True
+        assert "note" not in result
+
+    def test_reply_after_unlinked_edit_in_anchor_paragraph(self):
+        model = _model()
+        thread_id, anchor_para = self._thread_and_para(model)
+        tools.edit_paragraph(model, anchor_para, "Unlinked rewrite of the anchor paragraph.")
+        assert tools.add_comment_reply(model, thread_id, "Done.")["thread_edited"] is True
+
+    def test_other_authors_revisions_do_not_count(self):
+        model = _model()
+        thread_id, anchor_para = self._thread_and_para(model)
+        tools.edit_paragraph(model, anchor_para, "Someone else's rewrite.", author="Reviewer")
+        assert tools.add_comment_reply(model, thread_id, "Done.")["thread_edited"] is False
+
+    def test_noop_edit_is_marked_unchanged_and_not_linked(self):
+        model = _model()
+        thread_id, anchor_para = self._thread_and_para(model)
+        same = model.get_paragraph(anchor_para).plain_text
+        result = tools.edit_paragraph(model, anchor_para, same, addresses_thread_id=thread_id)
+        assert result["edit_count"] == 0
+        assert result["unchanged"] is True and "nothing was changed" in result["note"]
+        assert tools.add_comment_reply(model, thread_id, "Done.")["thread_edited"] is False
+
+    def test_real_edit_has_no_unchanged_flag(self):
+        model = _model()
+        para_id = _first_nonempty_para_id(model)
+        result = tools.edit_paragraph(model, para_id, "Different text entirely.")
+        assert "unchanged" not in result
 
 
 # --------------------------------------------------------------------------- #
@@ -439,6 +496,10 @@ class TestRegistry:
         "list_workspace_files", "read_document", "read_file", "create_document",
         "list_comments", "find_in_document", "read_paragraph", "edit_paragraph",
         "add_comment_reply", "add_comment", "remove_comment", "export_document",
+        "resolve_tracked_changes",
+        "split_paragraph", "merge_paragraphs", "insert_paragraph", "delete_paragraph",
+        "move_paragraph", "set_paragraph_style", "format_text",
+        "list_tables", "read_table", "edit_table", "delete_table",
     }
 
     def test_all_tools_registered(self):

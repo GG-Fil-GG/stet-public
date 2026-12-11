@@ -4,7 +4,7 @@ This guide walks you through compiling and testing the Windows desktop distribut
 
 ## Prerequisites
 
-- **Python 3.10+** installed and on your PATH
+- **Python 3.8+** installed and on your PATH
 - **Git** (optional; only if you clone the repo)
 - Enough disk space for the virtual environment and the built executable (roughly 500 MB–1 GB)
 
@@ -13,7 +13,7 @@ This guide walks you through compiling and testing the Windows desktop distribut
 Open PowerShell or Command Prompt and go to the project folder:
 
 ```powershell
-cd C:\path\to\stet
+cd C:\Users\tom78\Documents\stet
 ```
 
 (Use your actual path if different.)
@@ -61,6 +61,17 @@ pyinstaller Stet.spec
 - **Input:** `Stet.spec` (entry point: `desktop_app.py`; bundles `templates`, `static`, `config`, and `src`).
 - **Output:** A single executable at `dist\Stet.exe` (no console window; uses the native window via pywebview).
 
+By default the build never expires. For a tester build with an end date, set `STET_EXPIRES` (the last day the app
+opens, `YYYY-MM-DD`) before building; the build prints the expiry it used and stops if the date is not valid:
+
+```powershell
+$env:STET_EXPIRES = "2027-03-31"     # PowerShell; cmd: set STET_EXPIRES=2027-03-31
+pyinstaller Stet.spec
+Remove-Item Env:STET_EXPIRES         # so later builds have no expiry again
+```
+
+(macOS: `STET_EXPIRES=2027-03-31 pyinstaller Stet.spec`.)
+
 Build time is typically one to several minutes. If you see errors about missing modules, add them to `hiddenimports` in `Stet.spec` and rebuild.
 
 ## Step 5: Run and test the distributable
@@ -105,7 +116,7 @@ If the window closes immediately, run `Stet.exe` from a terminal to see if any e
 | **Import errors when running exe** | Add the missing module name to `hiddenimports` in `Stet.spec`, then run `pyinstaller Stet.spec` again. |
 | **Templates or static files not found** | Confirm `templates`, `static`, and `config` exist in the project root and are listed in the `datas` list in `Stet.spec`. |
 | **Window opens then closes** | Run from a terminal so you can see any traceback: `.\dist\Stet.exe` (or temporarily set `console=True` in `Stet.spec` and rebuild to see a console). |
-| **Beta / license notice** | The desktop build includes a beta date check. If the notice appears, the check may need to be updated or disabled for your build. |
+| **"This beta version has expired"** | The build was made with `STET_EXPIRES` set to a date that has passed. Rebuild without it (or with a later date); see Step 4. |
 
 ## Summary
 

@@ -1,52 +1,80 @@
 # Stet
 
-Stet helps you address reviewer comments in Word manuscripts. It reads a `.docx`, shows the comment threads, and uses a language model to suggest revisions and replies, then writes them back as Word tracked changes.
+A local app for revising Word manuscripts with AI. An agent addresses reviewer comments and applies its changes
+as valid tracked changes, keeping comment threads, replies and citation fields (EndNote, Zotero) intact. It works
+with cloud models and with local models (Ollama), so a manuscript need not leave your machine.
 
-> **stet** /stɛt/ — Latin for "let it stand" — a proofreader's mark meaning "ignore the correction, keep the original."
+**Scope:** Stet revises existing manuscripts; it does not write them from scratch or edit Excel/PowerPoint files.
+You review its changes in Word. Direction, scope boundary and plans: [docs/agentic_stet_roadmap.md](docs/agentic_stet_roadmap.md).
 
-## Quick start
+> **stet** /stɛt/ — *Latin: "let it stand"* — A proofreader's term meaning "ignore the correction, keep the original." Ironically, this app helps you *address* corrections, but with the wisdom to know when the original was right all along.
 
-Python 3.10 or newer.
+## Quick Start
 
 ```bash
-python3 -m venv .venv
-source .venv/bin/activate          # Windows: .venv\Scripts\activate
+# Activate virtual environment and install dependencies (first time)
+source .venv/bin/activate
 pip install -r requirements.txt
-cp .env.example .env               # then set OPENAI_API_KEY
+```
+
+The OpenAI API key goes in `.env` (`OPENAI_API_KEY=...`, gitignored).
+
+### Desktop app (recommended)
+
+```bash
+python desktop_app.py
+```
+
+Opens Stet in a native window (pywebview) with the agentic workspace. Native dialogs such as the
+**📂 Open folder** picker only work here. The previous card-based interface is reachable via the
+**Legacy UI** link in the header.
+
+### In a browser
+
+```bash
 python main.py
 ```
 
-Open **http://localhost:8000**.
+Then open **http://localhost:8000** — this opens the agentic workspace (`/workspace`). The card-based
+interface is at **http://localhost:8000/legacy**. Without the desktop shell, the folder picker falls back to
+typing a folder path.
 
-- `/` is the card UI: upload a document and work through comment threads one at a time.
-- `/workspace` is the agent workspace: open a folder, read the manuscript, and let the agent edit it.
+### Packaged builds
 
-The settings panel can take an OpenAI API key or an Ollama URL. If that field is empty, the app uses `OPENAI_API_KEY` from `.env`. Ollama must already be running locally if you choose it.
+`dist/Stet.app` / `Stet.exe` are PyInstaller builds (`Stet.spec`) and only reflect the code at the time they
+were built — rebuild before using one. Windows build steps: [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md).
+
+## Project Structure
+
+- `main.py` - FastAPI application entry point
+- `src/` - Main application code
+- `templates/` - Jinja2 HTML templates (HTMX partials)
+- `static/` - Static files (CSS, JS, images)
+- `docs/` - Specification and planning notes
+- `tests/` - Test files
+- `_archive/` - Old experimental code for reference
+- `test_data/` - Sample .docx files (gitignored)
+- `output/` - Generated outputs (gitignored)
+
+## Technology Stack
+
+- **Backend:** FastAPI (Python)
+- **Frontend:** HTMX + Tailwind CSS; pywebview desktop shell
+- **Templates:** Jinja2
+- **LLM Integration:** OpenAI, Ollama (configurable)
 
 ## Features
 
-- Upload `.docx` files that contain reviewer comments
-- Suggested revisions and reviewer replies
-- Tracked changes written back into the Word file
-- EndNote and Zotero field codes kept across edits
-- Paragraph split and merge
-- An agent workspace that can read the manuscript plus reference PDF, spreadsheet, RTF, and PowerPoint files
+**Agentic workspace** (`/workspace`, default):
 
-## Layout
+- Open a project folder; the agent reads the manuscript and supporting files (PDF, XLSX, CSV, RTF, PPTX, text)
+- One chat for instructions ("address the open reviewer comments", "reply to comment 5")
+- Tracked or untracked edits, comment replies, new comments; existing tracked changes by other authors are kept
+- Field code preservation (EndNote/Zotero citations maintained across edits)
+- Checkpoints and undo; explicit Save / Save a copy (the original is never overwritten automatically)
+- Model choice per run: OpenAI or a local Ollama model
 
-- `main.py` — application entry point
-- `src/` — application code
-- `templates/` and `static/` — the UI
-- `tests/` — the test suite, using fixtures in `test_data/synthetic/`
-- `test_data/local/` — for your own manuscripts; gitignored, so nothing you put there is committed
-- [docs/BUILD_WINDOWS.md](docs/BUILD_WINDOWS.md) — building the Windows desktop app
+**Legacy card UI** (`/legacy`): the original per-comment suggestion interface, kept as a regression baseline.
 
-## Tests
-
-```bash
-.venv/bin/python -m pytest tests/
-```
-
-## License
-
-[MIT](LICENSE)
+**Planned:** an MCP server so Claude and ChatGPT can use Stet's tools (Stage 2), and a read-only, Word-like
+preview plus table structure editing (Stage 3). Hand-editing in the workspace viewer is being retired.

@@ -1,11 +1,20 @@
 # -*- mode: python ; coding: utf-8 -*-
+import os
 import sys
+
+# Optional expiry for tester builds: STET_EXPIRES=2027-03-31 pyinstaller Stet.spec (unset = never expires).
+sys.path.insert(0, SPECPATH)
+from src.build_info import EXPIRES_ENV_VAR, write_build_info
+
+_build_info = write_build_info(os.path.join(SPECPATH, 'build', 'stet_build_info'), os.environ.get(EXPIRES_ENV_VAR))
+print(f"Stet build: expiry {os.environ.get(EXPIRES_ENV_VAR) or 'none'} ({_build_info})")
 
 a = Analysis(
     ['desktop_app.py'],
     pathex=[],
     binaries=[],
-    datas=[('templates', 'templates'), ('static', 'static'), ('config', 'config'), ('src', 'src'), ('.env.example', '.')],
+    datas=[('templates', 'templates'), ('static', 'static'), ('config', 'config'), ('src', 'src'), ('.env.example', '.'),
+           (str(_build_info), '.')],
     hiddenimports=['uvicorn.logging', 'uvicorn.loops', 'uvicorn.loops.auto', 
                    'uvicorn.protocols', 'uvicorn.protocols.http', 'uvicorn.protocols.http.auto',
                    'uvicorn.lifespan', 'uvicorn.lifespan.on',

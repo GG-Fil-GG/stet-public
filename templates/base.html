@@ -494,6 +494,8 @@
                 <h1 class="text-xl font-semibold text-gray-800">Stet</h1>
             </div>
             <div class="flex items-center space-x-4">
+                <a id="workspace-link" href="/workspace"
+                   class="text-xs text-gray-500 hover:text-gray-800 underline">Workspace</a>
                 <button id="settings-btn" 
                         onclick="document.getElementById('settings-modal').classList.remove('hidden')"
                         class="px-3 py-1.5 text-sm text-gray-600 hover:text-gray-800 hover:bg-gray-100 rounded-md transition">
@@ -645,7 +647,7 @@
             if (!localStorage.getItem('openai_model')) {
                 const openaiProvider = llmConfig.providers.find(p => p.id === 'openai');
                 if (openaiProvider) {
-                    const defaultModel = openaiProvider.default_model || openaiProvider.models[0]?.id || 'gpt-5-mini';
+                    const defaultModel = openaiProvider.default_model || openaiProvider.models[0]?.id || 'gpt-6.2-sol';
                     localStorage.setItem('openai_model', defaultModel);
                 }
             }
@@ -968,7 +970,7 @@ IMPORTANT GUIDELINES:
                     loadSessionInfo();
                     // If we're on a document, redirect to home
                     if (document.getElementById('document-loaded')) {
-                        window.location.href = '/';
+                        window.location.href = '/legacy';
                     }
                 } else {
                     alert('Some sessions could not be deleted: ' + data.message);

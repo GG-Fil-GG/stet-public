@@ -47,8 +47,7 @@ class LLMTransportMixin:
             "response_format": {"type": "json_object"}
         }
         
-        # GPT-5 mini doesn't support custom temperature
-        if "gpt-5" not in self.model.lower():
+        if llm_config.supports_temperature("openai", self.model):
             params["temperature"] = self.temperature
         
         response = self.client.chat.completions.create(**params)
@@ -158,8 +157,7 @@ class LLMTransportMixin:
             "response_format": {"type": "json_object"}  # Ensures valid JSON output
         }
         
-        # GPT-5 mini doesn't support custom temperature
-        if "gpt-5" not in self.model.lower():
+        if llm_config.supports_temperature("openai", self.model):
             params["temperature"] = self.temperature
         
         response = self.client.chat.completions.create(**params)

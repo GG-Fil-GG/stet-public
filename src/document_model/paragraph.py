@@ -4,9 +4,12 @@ Paragraph and Run data structures for the Document Model.
 These represent the content elements of a Word document.
 """
 
+import re
 from dataclasses import dataclass, field
 from typing import Optional, Dict, Any, List, Tuple
 from enum import Enum
+
+from .serializer_common import PLACEHOLDER_RE, TEXT_BOX_MARKER_RE, is_text_box_marker, strip_text_boxes
 
 
 class RevisionType(Enum):
@@ -202,6 +205,8 @@ class Run:
     # Track change context (if this run is inside w:ins or w:del)
     revision_type: Optional[RevisionType] = None
     revision_id: Optional[str] = None
+    revision_author: Optional[str] = None
+    revision_date: Optional[str] = None
     
     # Original XML (for elements we don't fully parse)
     _raw_xml: Optional[str] = None
@@ -234,6 +239,8 @@ class Run:
             'end_offset': self.end_offset,
             'revision_type': self.revision_type.value if self.revision_type else None,
             'revision_id': self.revision_id,
+            'revision_author': self.revision_author,
+            'revision_date': self.revision_date,
         }
     
     @classmethod
@@ -250,6 +257,8 @@ class Run:
             end_offset=data.get('end_offset', 0),
             revision_type=revision_type,
             revision_id=data.get('revision_id'),
+            revision_author=data.get('revision_author'),
+            revision_date=data.get('revision_date'),
         )
     
     def to_html(self) -> str:
@@ -318,7 +327,7 @@ class Paragraph:
     """
     # Identity
     para_id: str          # w14:paraId (8-char hex, first char MUST be 0-7)
-    text_id: str          # w14:textId (8-char hex, no constraint)
+    text_id: str          # w14:textId (8-char hex, > 0 and < 0x80000000)
     
     # Content
     runs: List[Run] = field(default_factory=list)
@@ -326,6 +335,10 @@ class Paragraph:
     # Formatting
     properties: ParagraphProperties = field(default_factory=ParagraphProperties)
     style_id: Optional[str] = None  # Reference to named style (e.g., "Heading1")
+    # M5: pending revision on the paragraph mark ("inserted", "deleted",
+    # "moved_from", "moved_to") and whether the paragraph holds moved text.
+    mark_revision: Optional[str] = None
+    has_moved_text: bool = False
     
     # Position in document
     index: int = 0  # Position in body.elements
@@ -351,12 +364,12 @@ class Paragraph:
         instead of the field code display text (e.g., [1]).
         """
         if self._plain_text is None:
-            # Get raw text from runs
+            # Get raw text from runs (a text box's run holds its marker, H17)
             raw = ''.join(
                 run.text for run in self.runs 
                 if not run.is_deleted()
             )
-            self._raw_text = raw
+            self._raw_text = self._without_box_markers(raw)
             
             # Apply field code placeholders if present
             # Replace ALL occurrences of each display text with its placeholder.
@@ -382,14 +395,37 @@ class Paragraph:
         For EndNote citations, this is typically something like "[1]" or "(Author 2023)".
         The display text is in <w:t> elements between the field code markers.
         """
-        import re
-        # Find all text content within the field code
-        text_matches = re.findall(r'<w:t[^>]*>([^<]*)</w:t>', field_xml)
+        # Find all text content within the field code (a text box has none, H17)
+        text_matches = re.findall(r'<w:t[^>]*>([^<]*)</w:t>', strip_text_boxes(field_xml))
         return ''.join(text_matches)
+
+    def _without_box_markers(self, text: str) -> str:
+        if not self.field_codes:
+            return text
+        return TEXT_BOX_MARKER_RE.sub(lambda m: '' if m.group(0) in self.field_codes else m.group(0), text)
+
+    def is_text_box_run(self, run: 'Run') -> bool:
+        """Whether ``run`` is a text box's marker run (H17)."""
+        return is_text_box_marker(run.text) and run.text in self.field_codes
+
+    def text_box_markers(self) -> List[str]:
+        """The paragraph's ``[TEXT_BOX_n]`` markers, in field-code order (H17)."""
+        return [ph for ph in self.field_codes if is_text_box_marker(ph)]
+
+    def to_run_text(self, text_with_placeholders: str) -> str:
+        """``text_with_placeholders`` as the runs hold it: citations as their display text, text-box markers kept."""
+        result = text_with_placeholders
+        for placeholder, field_xml in self.field_codes.items():
+            if is_text_box_marker(placeholder):
+                continue
+            display_text = self._extract_field_display_text(field_xml)
+            if display_text and placeholder in result:
+                result = result.replace(placeholder, display_text)
+        return result
     
     @property
     def raw_text(self) -> str:
-        """Get raw text without placeholder substitution (for export)."""
+        """Get raw text without placeholder substitution (for export); text-box markers removed (H17)."""
         if self._raw_text is None:
             # Trigger plain_text to compute _raw_text
             _ = self.plain_text
@@ -441,14 +477,10 @@ class Paragraph:
             text_with_placeholders: Text containing [CITATION_X] placeholders
             
         Returns:
-            Text with placeholders replaced by original display text (e.g., [1])
+            Text with placeholders replaced by original display text (e.g., [1]);
+            text-box markers removed (H17)
         """
-        result = text_with_placeholders
-        for placeholder, field_xml in self.field_codes.items():
-            display_text = self._extract_field_display_text(field_xml)
-            if display_text and placeholder in result:
-                result = result.replace(placeholder, display_text)
-        return result
+        return self._without_box_markers(self.to_run_text(text_with_placeholders))
     
     @property
     def full_text(self) -> str:
@@ -497,17 +529,56 @@ class Paragraph:
             current_offset = run.end_offset
         self.invalidate_cache()
     
+    def _run_offset(self, offset: int) -> int:
+        """Map an offset in ``plain_text`` (placeholders) to one in the runs' text (citation display text).
+
+        An offset inside a placeholder moves to the placeholder's nearer edge.
+        """
+        if not self.field_codes:
+            return offset
+        shift = 0
+        for m in re.finditer(r'\[CITATION_\d+\]', self.plain_text):
+            if m.start() >= offset:
+                break
+            display = self._extract_field_display_text(self.field_codes.get(m.group(0), ''))
+            if not display:
+                continue
+            if offset < m.end():
+                return m.start() + shift + (len(display) if offset - m.start() > m.end() - offset else 0)
+            shift += len(display) - len(m.group(0))
+        return offset + shift
+
+    def display_offset(self, offset: int) -> int:
+        """Map an offset in ``plain_text`` (citation placeholders, text-box markers) to one in the visible text.
+
+        An offset inside a placeholder or marker moves to its nearer edge; one past the end stays past it.
+        """
+        if not self.field_codes:
+            return offset
+        plain = self.plain_text
+        if offset > len(plain):
+            return len(self.get_display_text(plain)) + offset - len(plain)
+        for m in PLACEHOLDER_RE.finditer(plain):
+            if m.start() < offset < m.end():
+                offset = m.start() if offset - m.start() <= m.end() - offset else m.end()
+                break
+        return len(self.get_display_text(plain[:offset]))
+
     def insert_text(self, offset: int, text: str, formatting: Optional[RunFormatting] = None) -> None:
         """
         Insert text at a character offset.
         
         Args:
-            offset: Character position to insert at
-            text: Text to insert
+            offset: Character position to insert at (in ``plain_text``)
+            text: Text to insert (citation placeholders are stored as their display text,
+                text-box markers as they are)
             formatting: Formatting for the new text (uses run's formatting if None)
         """
         if not text:
             return
+        if self.field_codes:
+            offset = self._run_offset(offset)
+            text = self.to_run_text(text)
             
         run, offset_in_run = self.get_run_at_offset(offset)
         
@@ -576,6 +647,8 @@ class Paragraph:
             return ""
         
         deleted_text = self.plain_text[start:end]
+        if self.field_codes:
+            start, end = self._run_offset(start), self._run_offset(end)
         
         # Find affected runs and modify them
         runs_to_remove = []
@@ -619,6 +692,109 @@ class Paragraph:
         
         self.recalculate_run_offsets()
         return deleted_text
+
+    def has_revision_runs(self) -> bool:
+        """Does this paragraph carry tracked insertions/deletions from its source file?"""
+        return any(run.revision_type is not None for run in self.runs)
+
+    def replace_text_keeping_revisions(self, start: int, end: int, text: str) -> str:
+        """Replace ``plain_text[start:end]`` with ``text`` without disturbing tracked changes (H5).
+
+        Only the words the edit changes are touched: deleted runs stay where
+        they were, and surviving text of an inserted run stays inserted (same id,
+        author and date). New text joins the neighbouring run's formatting as a
+        plain run. Returns the replaced text.
+        """
+        import difflib
+
+        old_ph = self.plain_text
+        replaced = old_ph[start:end]
+        new_ph = old_ph[:start] + text + old_ph[end:]
+        old_raw = ''.join(run.text for run in self.runs if not run.is_deleted())
+        new_raw = self.to_run_text(new_ph) if self.field_codes else new_ph
+
+        spans: List[Tuple[int, int, Run]] = []
+        deleted_at: List[Tuple[int, Run]] = []
+        offset = 0
+        for run in self.runs:
+            if run.is_deleted():
+                deleted_at.append((offset, run))
+            else:
+                spans.append((offset, offset + len(run.text), run))
+                offset += len(run.text)
+
+        new_runs: List[Run] = []
+        next_deleted = 0
+
+        def flush_deleted(upto: int) -> None:
+            nonlocal next_deleted
+            while next_deleted < len(deleted_at) and deleted_at[next_deleted][0] <= upto:
+                new_runs.append(deleted_at[next_deleted][1])
+                next_deleted += 1
+
+        def piece_of(run: Run, piece: str, keep_revision: bool) -> Run:
+            return Run(
+                text=piece,
+                formatting=run.formatting.copy(),
+                style_id=run.style_id,
+                revision_type=run.revision_type if keep_revision else None,
+                revision_id=run.revision_id if keep_revision else None,
+                revision_author=run.revision_author if keep_revision else None,
+                revision_date=run.revision_date if keep_revision else None,
+            )
+
+        def run_near(pos: int) -> Optional[Run]:
+            for s, e, run in spans:
+                if s <= pos < e:
+                    return run
+            return spans[-1][2] if spans else None
+
+        token_re = r'\[TEXT_BOX_\d+\]|\w+|\s+|[^\w\s]'
+        old_tokens = re.findall(token_re, old_raw)
+        new_tokens = re.findall(token_re, new_raw)
+        old_at = [0]
+        for tok in old_tokens:
+            old_at.append(old_at[-1] + len(tok))
+        new_at = [0]
+        for tok in new_tokens:
+            new_at.append(new_at[-1] + len(tok))
+
+        for tag, t1, t2, u1, u2 in difflib.SequenceMatcher(
+            None, old_tokens, new_tokens, autojunk=False
+        ).get_opcodes():
+            i1, i2, j1, j2 = old_at[t1], old_at[t2], new_at[u1], new_at[u2]
+            if tag == 'equal':
+                for s, e, run in spans:
+                    a, b = max(s, i1), min(e, i2)
+                    if a < b:
+                        flush_deleted(a)
+                        new_runs.append(piece_of(run, old_raw[a:b], keep_revision=True))
+                continue
+            flush_deleted(i1)
+            if tag in ('replace', 'insert'):
+                near = run_near(i1)
+                if near is None:
+                    new_runs.append(Run(text=new_raw[j1:j2]))
+                else:
+                    new_runs.append(piece_of(near, new_raw[j1:j2], keep_revision=False))
+        flush_deleted(len(old_raw))
+
+        merged: List[Run] = []
+        for run in new_runs:
+            prev = merged[-1] if merged else None
+            if (
+                prev is not None
+                and prev.revision_type == run.revision_type
+                and prev.revision_id == run.revision_id
+                and prev.formatting == run.formatting
+                and prev.style_id == run.style_id
+            ):
+                prev.text += run.text
+            else:
+                merged.append(run)
+        self.runs = merged
+        self.recalculate_run_offsets()
+        return replaced
     
     def to_dict(self) -> Dict[str, Any]:
         """Serialize to dictionary."""
@@ -628,6 +804,8 @@ class Paragraph:
             'runs': [run.to_dict() for run in self.runs],
             'properties': self.properties.to_dict(),
             'style_id': self.style_id,
+            'mark_revision': self.mark_revision,
+            'has_moved_text': self.has_moved_text,
             'index': self.index,
             'field_codes': self.field_codes,
         }
@@ -641,6 +819,8 @@ class Paragraph:
             runs=[Run.from_dict(r) for r in data.get('runs', [])],
             properties=ParagraphProperties.from_dict(data.get('properties', {})),
             style_id=data.get('style_id'),
+            mark_revision=data.get('mark_revision'),
+            has_moved_text=bool(data.get('has_moved_text', False)),
             index=data.get('index', 0),
             field_codes=data.get('field_codes', {}),
         )

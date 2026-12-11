@@ -10,69 +10,67 @@ providers:
   openai:
     name: "OpenAI"
     requires_api_key: true
-    default_model: "gpt-5-mini"
+    default_model: "gpt-6.2-sol"
+    # Saved choices of retired models are mapped to their replacements (H6).
+    retired_models:
+      gpt-5.2: gpt-6.2-sol
+      gpt-5-mini: gpt-6.1-terra
+      gpt-5-nano: gpt-6-luna
+    # Prompts over 272K input tokens are billed at 2x input and 1.5x output.
+    # Cached-input prices, rate limits and knowledge cutoffs: not yet supplied.
     models:
-      gpt-5.2:
-        name: "GPT-5.2"
-        description: "Flagship model for coding and agentic tasks"
-        context_window: 400000
+      gpt-6.2-sol:
+        name: "GPT-6.2 Sol"
+        description: "Flagship model for agentic and writing tasks (default)"
+        context_window: 1050000
         max_output: 128000
-        knowledge_cutoff: "2025-08-31"
         supports_reasoning_tokens: true
+        supports_temperature: false
         supports_json: true
         supports_vision: true
         supports_audio: false
         # Pricing per 1M tokens
-        cost_per_1m_input: 1.75
-        cost_per_1m_cached_input: 0.175
-        cost_per_1m_output: 14.00
-        # Rate limits by tier (RPM = requests/min, TPM = tokens/min)
-        rate_limits:
-          tier_1: { rpm: 500, tpm: 500000 }
-          tier_2: { rpm: 5000, tpm: 1000000 }
-          tier_3: { rpm: 5000, tpm: 2000000 }
-          tier_4: { rpm: 10000, tpm: 4000000 }
-          tier_5: { rpm: 15000, tpm: 40000000 }
+        cost_per_1m_input: 2.00
+        cost_per_1m_output: 10.00
 
-      gpt-5-mini:
-        name: "GPT-5 Mini"
+      gpt-6.2-astra:
+        name: "GPT-6.2 Astra"
+        description: "Premium, most capable"
+        context_window: 1050000
+        max_output: 128000
+        supports_reasoning_tokens: true
+        supports_temperature: false
+        supports_json: true
+        supports_vision: true
+        supports_audio: false
+        cost_per_1m_input: 8.00
+        cost_per_1m_output: 40.00
+
+      gpt-6.1-terra:
+        name: "GPT-6.1 Terra"
         description: "Fast, affordable"
-        context_window: 400000
+        context_window: 1050000
         max_output: 128000
-        knowledge_cutoff: "2024-05-31"
         supports_reasoning_tokens: true
+        supports_temperature: false
         supports_json: true
         supports_vision: true
         supports_audio: false
-        cost_per_1m_input: 0.25
-        cost_per_1m_cached_input: 0.025
-        cost_per_1m_output: 2.00
-        rate_limits:
-          tier_1: { rpm: 500, tpm: 500000 }
-          tier_2: { rpm: 5000, tpm: 2000000 }
-          tier_3: { rpm: 5000, tpm: 4000000 }
-          tier_4: { rpm: 10000, tpm: 10000000 }
-          tier_5: { rpm: 30000, tpm: 180000000 }
+        cost_per_1m_input: 1.00
+        cost_per_1m_output: 5.00
 
-      gpt-5-nano:
-        name: "GPT-5 Nano"
+      gpt-6-luna:
+        name: "GPT-6 Luna"
         description: "Cheapest, fastest"
-        context_window: 400000
+        context_window: 1050000
         max_output: 128000
-        knowledge_cutoff: "2024-05-31"
         supports_reasoning_tokens: true
+        supports_temperature: false
         supports_json: true
         supports_vision: true
         supports_audio: false
-        cost_per_1m_input: 0.05
-        cost_per_1m_cached_input: 0.005
-        cost_per_1m_output: 0.40
-        rate_limits:
-          tier_1: { rpm: 500, tpm: 200000 }
-          tier_2: { rpm: 5000, tpm: 2000000 }
-          tier_3: { rpm: 5000, tpm: 4000000 }
-          tier_4: { rpm: 10000, tpm: 10000000 }
-          tier_5: { rpm: 30000, tpm: 180000000 }
+        cost_per_1m_input: 0.10
+        cost_per_1m_output: 0.50
 
   ollama:
     name: "Ollama (Local)"

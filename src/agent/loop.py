@@ -15,9 +15,11 @@ constructor args.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 import time
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
@@ -38,6 +40,18 @@ if TYPE_CHECKING:  # pragma: no cover - typing only
 logger = logging.getLogger(__name__)
 
 DEFAULT_MAX_STEPS = 20
+
+
+def _check_arguments(spec: ToolSpec, kwargs: dict) -> None:
+    """Raise ``invalid_arguments`` if ``kwargs`` don't fit the handler's signature (H3).
+
+    Checked before the call so a model's missing/unknown argument becomes a tool
+    error it can correct; a ``TypeError`` raised inside a handler still propagates.
+    """
+    try:
+        inspect.signature(spec.handler).bind(**kwargs)
+    except TypeError as exc:
+        raise ToolError("invalid_arguments", f"{spec.name}: {exc}") from None
 
 
 def _summarize_args(arguments: dict) -> str:
@@ -117,10 +131,15 @@ class AgentLoop:
         error_policy: ToolErrorPolicy = ToolErrorPolicy.REPORT_AND_SKIP,
         system_prompt: str | None = None,
         transcript: "RunTranscript | None" = None,
+        tool_lock: "AbstractContextManager | None" = None,
+        state_dir: Path | str | None = None,
     ) -> None:
         self.client = client
         self.model = model
         self.workspace_root = workspace_root
+        if state_dir is None and workspace_root is not None:
+            state_dir = Path(workspace_root) / ".stet"
+        self.state_dir = state_dir
         self.checkpoint_store = checkpoint_store
         self.max_steps = max_steps
         self.checkpoint_policy = checkpoint_policy
@@ -130,6 +149,9 @@ class AgentLoop:
         # and pure-engine use; the route attaches one so a stopped/crashed run is
         # still reviewable under .stet/runs/.
         self.transcript = transcript
+        # Held around each tool handler (never the LLM call) so concurrent
+        # document reads see a between-tool-calls state (H2).
+        self.tool_lock = tool_lock if tool_lock is not None else nullcontext()
 
     # ------------------------------------------------------------------ #
     # Public API
@@ -191,12 +213,13 @@ class AgentLoop:
             kwargs["overwrite"] = True
             self._inject(spec, kwargs)
             try:
-                result = spec.handler(**kwargs)
+                with self.tool_lock:
+                    result = spec.handler(**kwargs)
                 steps.append(AgentStep(pending.tool_name, dict(pending.arguments), result=result))
                 messages.append(
                     Message.user(
                         f"Confirmed: overwrite approved. {pending.tool_name} completed "
-                        f"with result {json.dumps(result)}."
+                        f"with result {json.dumps(result, ensure_ascii=False)}."
                     )
                 )
             except ToolError as exc:
@@ -262,6 +285,15 @@ class AgentLoop:
                     dropped = step.result.get("removed_citations")
                     if dropped:
                         outcome += f" [dropped citations: {', '.join(dropped)}]"
+                    altered = step.result.get("altered_numbers")
+                    if altered:
+                        outcome += f" [altered numbers: {', '.join(altered)}]"
+                    degraded = step.result.get("degraded_citations")
+                    if degraded:
+                        outcome += (
+                            " [degraded citations: "
+                            + ", ".join(d["placeholder"] for d in degraded) + "]"
+                        )
                 logger.info(
                     "Step %d: %s(%s) -> %s",
                     step_no, step.tool_name, _summarize_args(step.arguments), outcome,
@@ -286,7 +318,7 @@ class AgentLoop:
         """Append stub tool results for calls skipped by a mid-step cancel."""
         stub = {"error": "cancelled", "message": "Run cancelled by user before this tool executed."}
         for tc in tool_calls:
-            messages.append(Message.tool(tc.id, tc.name, json.dumps(stub)))
+            messages.append(Message.tool(tc.id, tc.name, json.dumps(stub, ensure_ascii=False)))
 
     def _execute_tool_call(
         self, tool_call: ToolCall
@@ -296,7 +328,7 @@ class AgentLoop:
         except KeyError:
             error = {"error": "unknown_tool", "message": f"Unknown tool: {tool_call.name}"}
             return (
-                Message.tool(tool_call.id, tool_call.name, json.dumps(error)),
+                Message.tool(tool_call.id, tool_call.name, json.dumps(error, ensure_ascii=False)),
                 AgentStep(tool_call.name, dict(tool_call.arguments), error=error),
                 _ERROR,
                 None,
@@ -312,16 +344,18 @@ class AgentLoop:
         try:
             kwargs = dict(tool_call.arguments)
             self._inject(spec, kwargs)  # may raise ToolError (e.g. outside_workspace)
-            result = spec.handler(**kwargs)
+            _check_arguments(spec, kwargs)
+            with self.tool_lock:
+                result = spec.handler(**kwargs)
             return (
-                Message.tool(tool_call.id, tool_call.name, json.dumps(result)),
+                Message.tool(tool_call.id, tool_call.name, json.dumps(result, ensure_ascii=False)),
                 AgentStep(tool_call.name, dict(tool_call.arguments), result=result),
                 _OK,
                 None,
             )
         except ToolError as exc:
             step = AgentStep(tool_call.name, dict(tool_call.arguments), error=exc.to_dict())
-            message = Message.tool(tool_call.id, tool_call.name, json.dumps(exc.to_dict()))
+            message = Message.tool(tool_call.id, tool_call.name, json.dumps(exc.to_dict(), ensure_ascii=False))
             if exc.code == "overwrite_requires_confirmation":
                 pending = PendingConfirmation(tool_call.name, dict(tool_call.arguments), exc.message)
                 return message, step, _CONFIRM, pending
@@ -338,6 +372,8 @@ class AgentLoop:
             kwargs["model"] = self.model
         if spec.requires_workspace_root:
             kwargs["workspace_root"] = self.workspace_root
+        if spec.requires_state_dir:
+            kwargs["state_dir"] = self.state_dir
         if spec.path_args and self.workspace_root is not None:
             for arg in spec.path_args:
                 if kwargs.get(arg) is not None:

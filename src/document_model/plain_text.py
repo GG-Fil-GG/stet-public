@@ -744,6 +744,11 @@ class PlainTextViewBuilder:
             # Calculate plain text offsets
             start_offset = para_start + comment.anchor.start_offset
             end_offset = para_start + comment.anchor.end_offset
+            if comment.anchor.spans_paragraphs:
+                # end_offset is relative to the end paragraph (H10)
+                end_start, end_end = para_boundaries.get(comment.anchor.end_para_id, (para_end, para_end))
+                para_end = end_end
+                end_offset = end_start + comment.anchor.end_offset
             
             # Clamp to paragraph boundaries
             start_offset = max(para_start, min(start_offset, para_end))

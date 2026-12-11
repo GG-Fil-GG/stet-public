@@ -32,7 +32,12 @@ TEST_DOCUMENTS = [
     ("test.docx", "Simple - 4 comments, our baseline"),
     ("test_comment_chain.docx", "Already has threading - can we add more?"),
     ("dummy.docx", "Simple - 3 comments"),
-    # Real manuscripts stay in test_data/local/ and are not listed here.
+    ("260120_GSK_Botox OABNB PMS Final analysis_Main text_In template_yy_2Feb26_GF.docx", 
+     "Medium - 23 comments"),
+    ("NOVITHM510158_PROs in CML-CP_review_outline_03Sep25 (002)_AK review 25 Sep 2025_manual edit.docx",
+     "Complex - 76 comments, manual edits"),
+    ("251219_NIV CUP PMS paper_2nd draft v2_ONO_Tracked.docx",
+     "Complex - 102 comments, has track changes"),
 ]
 
 # XML namespaces

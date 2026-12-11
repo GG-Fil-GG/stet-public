@@ -8,11 +8,12 @@ Handles the complexity of Word's 4-file comment system:
 - commentsExtensible.xml: UTC timestamps
 """
 
+import re
 from dataclasses import dataclass, field
 from datetime import datetime
-from typing import Optional, Dict, List, Set
+from typing import Optional, Dict, List, Set, Tuple
 
-from .utils import generate_valid_para_id, generate_hex_id, generate_comment_id
+from .utils import generate_valid_para_id, generate_hex_id, generate_comment_id, generate_durable_id, generate_text_id
 
 
 def _normalize_datetime_for_sort(dt: Optional[datetime]) -> datetime:
@@ -163,7 +164,8 @@ class Comment:
     
     ID Constraints (validated 2026-02-16):
     - para_id: First char MUST be 0-7 (Word rejects 8-F as signed int overflow)
-    - text_id, durable_id, rsid: NO constraint (full 0-F range works)
+    - text_id: below 0x80000000; durable_id: below 0x7FFFFFFF (Word collapses the
+      comment's range otherwise, H18); rsid: no constraint
     - comment_id: Integer, no specific constraint
     """
     # Primary identity (from comments.xml)
@@ -185,14 +187,22 @@ class Comment:
     is_resolved: bool = False               # w15:done
     
     # Durable identity (from commentsIds.xml)
-    durable_id: str = ""                    # w16cid:durableId (no constraint)
+    durable_id: str = ""                    # w16cid:durableId (> 0, < 0x7FFFFFFF)
     
     # Additional IDs
-    text_id: str = ""                       # w14:textId (no constraint)
+    text_id: str = ""                       # w14:textId (> 0, < 0x80000000)
     rsid: str = ""                          # w:rsidR (no constraint)
     
     # Anchor in document (from document.xml)
     anchor: Optional[CommentAnchor] = None
+
+    # Stage 3 M1: formatted pieces of a comment Stet writes, as
+    # {"text", "bold", "italic", "highlight"}; None means one plain run.
+    text_segments: Optional[List[Dict]] = None
+
+    # Stage 3 M3: the same shape, read from a comment in the file, for display
+    # only. The serializer never writes it; None when the comment is unformatted.
+    display_segments: Optional[List[Dict]] = None
     
     @property
     def is_root(self) -> bool:
@@ -231,6 +241,8 @@ class Comment:
             'text_id': self.text_id,
             'rsid': self.rsid,
             'anchor': self.anchor.to_dict() if self.anchor else None,
+            'text_segments': self.text_segments,
+            'display_segments': self.display_segments,
         }
     
     @classmethod
@@ -260,7 +272,80 @@ class Comment:
             text_id=data.get('text_id', ''),
             rsid=data.get('rsid', ''),
             anchor=anchor,
+            text_segments=data.get('text_segments'),
+            display_segments=data.get('display_segments'),
         )
+
+
+# --------------------------------------------------------------------------- #
+# Comment markup (Stage 3 M1): **bold**, *italic*, ==highlight== in text
+# --------------------------------------------------------------------------- #
+
+_MARKUP_TOKEN_RE = re.compile(r'\\([*=])|(\*\*|==|\*)')
+_MARKUP_STYLE = {'**': 'bold', '*': 'italic', '==': 'highlight'}
+
+
+def parse_comment_markup(text: str) -> Tuple[str, Optional[List[Dict]]]:
+    """Split comment ``text`` written with markup into plain text and formatted segments.
+
+    Only paired markers count; unpaired ones, and characters escaped with a
+    backslash, stay literal. A single ``*`` inside a word is literal. Returns
+    ``(plain_text, segments)``; ``segments`` is None when nothing is formatted.
+    """
+    tokens: List[list] = []  # ['text', str] or ['mark', kind, can_open, can_close]
+    pos = 0
+    for match in _MARKUP_TOKEN_RE.finditer(text):
+        if match.start() > pos:
+            tokens.append(['text', text[pos:match.start()]])
+        if match.group(1):
+            tokens.append(['text', match.group(1)])
+        else:
+            kind = match.group(2)
+            before = text[match.start() - 1] if match.start() > 0 else ' '
+            after = text[match.end()] if match.end() < len(text) else ' '
+            can_open = not after.isspace()
+            can_close = not before.isspace()
+            if kind == '*':
+                can_open = can_open and not before.isalnum()
+                can_close = can_close and not after.isalnum()
+            tokens.append(['mark', kind, can_open, can_close])
+        pos = match.end()
+    if pos < len(text):
+        tokens.append(['text', text[pos:]])
+
+    paired: Dict[int, int] = {}
+    stack: List[int] = []
+    for index, token in enumerate(tokens):
+        if token[0] != 'mark':
+            continue
+        opener = next((i for i in reversed(stack) if tokens[i][1] == token[1]), None)
+        if opener is not None and token[3]:
+            stack.remove(opener)
+            paired[opener] = index
+            paired[index] = opener
+        elif token[2]:
+            stack.append(index)
+
+    segments: List[Dict] = []
+    active = {'bold': 0, 'italic': 0, 'highlight': 0}
+    for index, token in enumerate(tokens):
+        if token[0] == 'mark' and index in paired:
+            active[_MARKUP_STYLE[token[1]]] += 1 if paired[index] > index else -1
+            continue
+        piece = token[1]
+        style = {
+            'bold': active['bold'] > 0,
+            'italic': active['italic'] > 0,
+            'highlight': 'yellow' if active['highlight'] > 0 else None,
+        }
+        if segments and all(segments[-1][k] == v for k, v in style.items()):
+            segments[-1]['text'] += piece
+        else:
+            segments.append({'text': piece, **style})
+    plain = ''.join(s['text'] for s in segments)
+    if not any(s['bold'] or s['italic'] or s['highlight'] for s in segments):
+        return plain, None
+    return plain, [s for s in segments if s['text']]
 
 
 @dataclass
@@ -448,7 +533,8 @@ class CommentStore:
         Handles all the complexity:
         - Generates new IDs (comment_id, para_id, durable_id, text_id, rsid)
         - CRITICAL: para_id must use constrained generation (first char 0-7)
-        - Other hex IDs (durable_id, text_id, rsid) can use full 0-F range
+        - durable_id and text_id have their own limits (generate_durable_id,
+          generate_text_id); rsid can use the full 0-F range
         - Sets up threading relationship (paraIdParent points to ROOT)
         
         Note: Replies do NOT have anchors in document.xml. They are only
@@ -471,8 +557,8 @@ class CommentStore:
         # Generate IDs with collision checking
         new_comment_id = generate_comment_id(self._existing_comment_ids)
         new_para_id = generate_valid_para_id(self._existing_para_ids)
-        new_durable_id = generate_hex_id(self._existing_durable_ids)
-        new_text_id = generate_hex_id(self._existing_text_ids)
+        new_durable_id = generate_durable_id(self._existing_durable_ids)
+        new_text_id = generate_text_id(self._existing_text_ids)
         new_rsid = generate_hex_id(self._existing_rsids)
         
         # IMPORTANT: Replies do NOT have anchors in document.xml
@@ -537,8 +623,8 @@ class CommentStore:
         """
         new_comment_id = generate_comment_id(self._existing_comment_ids)
         new_para_id = generate_valid_para_id(self._existing_para_ids)
-        new_durable_id = generate_hex_id(self._existing_durable_ids)
-        new_text_id = generate_hex_id(self._existing_text_ids)
+        new_durable_id = generate_durable_id(self._existing_durable_ids)
+        new_text_id = generate_text_id(self._existing_text_ids)
         new_rsid = generate_hex_id(self._existing_rsids)
 
         if not author_initials:

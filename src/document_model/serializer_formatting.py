@@ -11,7 +11,18 @@ logger = logging.getLogger(__name__)
 
 from .paragraph import RunFormatting
 
-from .serializer_common import _sanitize_for_xml
+from .serializer_common import _TAG_ATTRS, _sanitize_for_xml, element_end, first_element
+
+_ZERO_WIDTH_MARKERS = (
+    'bookmarkStart', 'bookmarkEnd',
+    'moveFromRangeStart', 'moveFromRangeEnd', 'moveToRangeStart', 'moveToRangeEnd',
+)
+_COMMENT_MARKERS = ('commentRangeStart', 'commentRangeEnd')
+_SCAN_RE = re.compile(
+    r'<w:(pPr|del|ins|r|moveFrom|moveTo|' + '|'.join(_ZERO_WIDTH_MARKERS + _COMMENT_MARKERS) + r')\b'
+    + _TAG_ATTRS + r'(/?)>|</w:ins>'
+)
+
 
 class SerializerFormattingMixin:
     """Mixin providing serializer methods."""
@@ -25,59 +36,174 @@ class SerializerFormattingMixin:
         - 'rPr': The run properties XML (formatting)
         - 'start_pos': Character position where this run starts
         - 'end_pos': Character position where this run ends
+        - 'in_field': True if the run is a field's display text (e.g. a citation)
         
+        - 'ins_open' / 'ins_key': the existing ``<w:ins …>`` open tag wrapping the
+          run and an index identifying that element (``None`` outside one)
+
         This allows mapping diff operations back to original runs and preserving formatting.
         """
-        runs = []
+        return self._scan_paragraph_content(para_content)[0]
+
+    def _scan_paragraph_content(
+        self, para_content: str, skip_text_boxes: bool = False
+    ) -> Tuple[List[Dict], List[Dict]]:
+        """Walk a ``<w:p>``'s content into visible runs and zero-width items (H5).
+
+        ``skip_text_boxes``: a run holding a text box directly in the paragraph is
+        left out, because the paragraph's ``[TEXT_BOX_n]`` marker writes it back (H17).
+
+        Returns ``(runs, zero_width)``. ``runs`` is as documented on
+        ``_extract_runs_with_formatting``. ``zero_width`` lists elements that carry
+        no visible text but must survive a rebuild in place: existing ``<w:del>``
+        blocks, move blocks and bookmarks, as ``{'pos', 'xml', 'ins_open'}`` with
+        ``pos`` the visible-text offset they sit at. ``w:pPr`` is skipped (the
+        caller copies it), as are reference runs and comment ranges that open and
+        close in this paragraph (handled by the anchor code). The single
+        ``commentRange*`` marker of a range spanning paragraphs is zero-width.
+        """
+        runs: List[Dict] = []
+        zero_width: List[Dict] = []
         current_pos = 0
-        
-        # Remove deletion content (shouldn't be in visible text)
-        para_without_del = re.sub(
-            r'<w:del[^>]*>.*?</w:del>',
-            '',
-            para_content,
-            flags=re.DOTALL
-        )
-        
-        # Find all runs (including those inside w:ins)
-        run_pattern = re.compile(r'<w:r(?:\s[^>]*)?>.*?</w:r>', re.DOTALL)
-        
-        for run_match in run_pattern.finditer(para_without_del):
-            run_xml = run_match.group(0)
-            
-            # Skip commentReference runs (they don't contain visible text)
-            if '<w:commentReference' in run_xml:
+        field_depth = 0
+        ins_open: Optional[str] = None
+        ins_key: Optional[int] = None
+        ins_count = 0
+        comment_markers: List[Tuple[str, str, Dict]] = []
+        pos = 0
+        while True:
+            m = _SCAN_RE.search(para_content, pos)
+            if not m:
+                break
+            if m.group(0) == '</w:ins>':
+                ins_open = ins_key = None
+                pos = m.end()
                 continue
-            
-            # Skip annotationRef runs
-            if '<w:annotationRef' in run_xml:
+            tag = m.group(1)
+            if m.group(2):  # self-closing (bookmarks, move ranges, comment ranges)
+                if tag in _COMMENT_MARKERS:
+                    cid = re.search(r'w:id="([^"]*)"', m.group(0))
+                    item = {'pos': current_pos, 'xml': m.group(0), 'ins_open': ins_open, 'ins_key': ins_key}
+                    comment_markers.append((tag, cid.group(1) if cid else '', item))
+                    zero_width.append(item)
+                elif tag in _ZERO_WIDTH_MARKERS and field_depth == 0:
+                    zero_width.append({'pos': current_pos, 'xml': m.group(0), 'ins_open': ins_open, 'ins_key': ins_key})
+                pos = m.end()
                 continue
-            
-            # Extract run properties (formatting)
-            rPr_match = re.search(r'<w:rPr[^>]*>.*?</w:rPr>', run_xml, re.DOTALL)
-            rPr = rPr_match.group(0) if rPr_match else ''
-            
-            # Extract text from <w:t> elements in this run
-            text_parts = re.findall(r'<w:t[^>]*>([^<]*)</w:t>', run_xml)
-            run_text = ''.join(text_parts)
-            
-            # Also check for <w:br/> (line breaks)
-            if '<w:br' in run_xml:
-                run_text = run_text + '\n'
-            
-            if run_text:  # Only add runs that have text
-                # Parse rPr into a formatting set for comparison
-                formatting = self._parse_rPr_to_formatting_set(rPr)
+            if tag == 'ins':
+                ins_count += 1
+                ins_open, ins_key = m.group(0), ins_count
+                pos = m.end()
+                continue
+            end = element_end(para_content, m.start(), tag)
+            if end == -1:
+                break
+            if tag != 'r':
+                # Inside a field, the field's own XML (restored whole) carries it
+                if tag != 'pPr' and field_depth == 0:
+                    zero_width.append({
+                        'pos': current_pos, 'xml': para_content[m.start():end],
+                        'ins_open': ins_open, 'ins_key': ins_key,
+                    })
+                pos = end
+                continue
+
+            run_xml = para_content[m.start():end]
+            pos = end
+
+            # A text box: its text is not the paragraph's, so the run goes back whole
+            if '<w:txbxContent' in run_xml:
+                if skip_text_boxes and ins_open is None:
+                    continue
+                zero_width.append({'pos': current_pos, 'xml': run_xml, 'ins_open': ins_open, 'ins_key': ins_key})
+                continue
+
+            field_depth += run_xml.count('w:fldCharType="begin"')
+            field_depth -= run_xml.count('w:fldCharType="end"')
+
+            # Skip commentReference / annotationRef runs (no visible text)
+            if '<w:commentReference' in run_xml or '<w:annotationRef' in run_xml:
+                continue
+
+            rPr = first_element(run_xml, 'rPr')
+            run_text = ''.join(re.findall(r'<w:t[^>]*>([^<]*)</w:t>', run_xml))
+            if not run_text:
+                # Page breaks, footnote references, drawings, symbols. Field-code
+                # runs are restored from the paragraph's field codes instead.
+                if field_depth == 0 and 'w:fldChar' not in run_xml and 'w:instrText' not in run_xml:
+                    zero_width.append({'pos': current_pos, 'xml': run_xml, 'ins_open': ins_open, 'ins_key': ins_key})
+                continue
+            if run_text:
                 runs.append({
                     'text': run_text,
                     'rPr': rPr,
-                    'formatting': formatting,
+                    'formatting': self._parse_rPr_to_formatting_set(rPr),
                     'start_pos': current_pos,
-                    'end_pos': current_pos + len(run_text)
+                    'end_pos': current_pos + len(run_text),
+                    'in_field': field_depth > 0,
+                    'ins_open': ins_open,
+                    'ins_key': ins_key,
                 })
                 current_pos += len(run_text)
-        
-        return runs
+        tags_by_id: Dict[str, set] = {}
+        for tag, cid, _item in comment_markers:
+            tags_by_id.setdefault(cid, set()).add(tag)
+        paired = {id(item) for _tag, cid, item in comment_markers if len(tags_by_id[cid]) > 1}
+        return runs, [z for z in zero_width if id(z) not in paired]
+
+    def _inherited_rpr_for_insert(
+        self,
+        original_runs: List[Dict],
+        orig_pos: int,
+        replaced_pos: Optional[int] = None,
+    ) -> str:
+        """Return the ``<w:rPr>`` a plain-text insertion at ``orig_pos`` should carry.
+
+        Mirrors typing in Word: a replacement takes the formatting of the first
+        replaced character; a pure insertion takes the formatting of the run it
+        lands in, or of the preceding run at a boundary (following run at the
+        paragraph start). Field display runs and superscript/subscript runs are
+        never inherited from, so text typed next to a citation marker or
+        footnote reference does not become superscript.
+        """
+        def run_at(pos: int) -> Optional[Dict]:
+            for run in original_runs:
+                if run['start_pos'] <= pos < run['end_pos']:
+                    return run
+            return None
+
+        def usable(run: Optional[Dict]) -> bool:
+            return (
+                run is not None
+                and not run.get('in_field')
+                and not ({'superscript', 'subscript'} & run.get('formatting', set()))
+            )
+
+        candidates: List[Optional[Dict]] = []
+        if replaced_pos is not None:
+            candidates.append(run_at(replaced_pos))
+        before = run_at(orig_pos - 1) if orig_pos > 0 else None
+        after = run_at(orig_pos)
+        if before is not None and before is after:
+            candidates.append(before)
+        else:
+            candidates.extend([before, after])
+
+        for run in candidates:
+            if usable(run):
+                return self._strip_rpr_for_insert(run['rPr'])
+        return ''
+
+    @staticmethod
+    def _strip_rpr_for_insert(rpr: str) -> str:
+        """Drop tracked-format history and vertical alignment from an inherited rPr."""
+        if not rpr:
+            return ''
+        rpr = re.sub(r'<w:rPrChange\b.*?</w:rPrChange>', '', rpr, flags=re.DOTALL)
+        rpr = re.sub(r'<w:vertAlign\b[^>]*/>', '', rpr)
+        if re.fullmatch(r'<w:rPr[^>]*>\s*</w:rPr>', rpr):
+            return ''
+        return rpr
     
     def _parse_rPr_to_formatting_set(self, rPr_xml: str) -> set:
         """

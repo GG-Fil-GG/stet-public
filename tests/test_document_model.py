@@ -12,6 +12,7 @@ from src.document_model import (
     DocumentModel,
     DocumentBody,
     Table,
+    TableCell,
     
     # Paragraph
     Paragraph,
@@ -688,8 +689,8 @@ class TestDocumentBody:
         
         # Add table with paragraphs
         table = Table(rows=[
-            [Paragraph(para_id="11234567", text_id="B1234567", runs=[Run(text="Cell 1")])],
-            [Paragraph(para_id="21234567", text_id="C1234567", runs=[Run(text="Cell 2")])]
+            [TableCell([Paragraph(para_id="11234567", text_id="B1234567", runs=[Run(text="Cell 1")])])],
+            [TableCell([Paragraph(para_id="21234567", text_id="C1234567", runs=[Run(text="Cell 2")])])]
         ])
         body.add_element(table)
         
@@ -709,7 +710,7 @@ class TestDocumentBody:
         body = DocumentBody()
         
         table = Table(rows=[
-            [Paragraph(para_id="11234567", text_id="B1234567", runs=[Run(text="Cell 1")])]
+            [TableCell([Paragraph(para_id="11234567", text_id="B1234567", runs=[Run(text="Cell 1")])])]
         ])
         body.add_element(table)
         

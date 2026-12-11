@@ -19,8 +19,8 @@ def sanitize_filename(name: str, max_length: int = 40) -> str:
     Convert a filename to a safe, lowercase slug.
     
     Examples:
-        "251208_Example Study PMS Final analysis_4th draft.docx"
-        → "example_study_pms_final_analysis_4th"
+        "251208_GSK_Botox OABNB PMS Final analysis_4th draft.docx"
+        → "gsk_botox_oabnb_pms"
     """
     # Remove file extension
     name = Path(name).stem
@@ -219,7 +219,7 @@ def list_document_outputs(base_output_dir: str = "output") -> list:
 
 if __name__ == "__main__":
     # Test with sample document name
-    test_doc = "251208_Example Study PMS Final analysis_4th draft.docx"
+    test_doc = "251208_GSK_Botox OABNB PMS Final analysis_4th draft_Tracked_GSK20251210_12Dec25_GF.docx"
     
     print("=" * 60)
     print("Output Manager Test")

@@ -117,6 +117,8 @@ def convert_dom_thread_for_llm(
             from src.document_model import RevisionType
             current_pos = 0
             for run in para.runs:
+                if para.is_text_box_run(run):
+                    continue
                 run_end = current_pos + len(run.text)
                 if (run.revision_type == RevisionType.DELETION and
                     current_pos < root_anchor.end_offset and

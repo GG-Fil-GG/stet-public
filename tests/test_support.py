@@ -18,6 +18,15 @@ TEST_TC_IN_RANGE_DOCX = SYNTHETIC_TEST_DATA_DIR / "test_tc_in_range.docx"
 # and an en-dash year range — added in M9e to cover the field-code edit path that
 # real manuscripts exercise but earlier fixtures did not.
 CITATION_FIELD_DOCX = SYNTHETIC_TEST_DATA_DIR / "citation_field.docx"
+# Comment-reader edge cases (see docs/comment_reading_issues.md): a multi-paragraph
+# comment whose aux-file entries key on its FIRST paraId (with reversed/positional-
+# breaking order + mixed-case paraId), durableId-keyed UTC timestamps, and a comment
+# anchored inside a footnote.
+COMMENT_EDGE_CASES_DOCX = SYNTHETIC_TEST_DATA_DIR / "comment_edge_cases.docx"
+# Dash-family fixture (M9f): a paragraph with a figure dash U+2012 range + a
+# citation field, and one with an en dash U+2013 range — for the deterministic
+# dash/control-char robustness floor.
+DASH_FAMILY_DOCX = SYNTHETIC_TEST_DATA_DIR / "dash_family.docx"
 SAMPLE_XLSX = SYNTHETIC_TEST_DATA_DIR / "attachments" / "adsl.xlsx"
 SAMPLE_RTF = SYNTHETIC_TEST_DATA_DIR / "attachments" / "sample.rtf"
 SAMPLE_PPTX = SYNTHETIC_TEST_DATA_DIR / "attachments" / "sample.pptx"

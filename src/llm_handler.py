@@ -82,7 +82,7 @@ class LLMHandler(LLMPromptsMixin, LLMTransportMixin):
         # Set up provider-specific configuration
         if self.provider == "openai":
             # Use model from arg, or default from config
-            self.model = model or llm_config.get_default_model('openai')
+            self.model = llm_config.resolve_model('openai', model or llm_config.get_default_model('openai'))
             
             # API key: prefer passed value, then env var
             self.api_key = api_key or os.getenv('OPENAI_API_KEY')
@@ -309,7 +309,7 @@ if __name__ == "__main__":
     from src.session_utils import convert_dom_thread_for_llm
     
     # Default test file
-    docx_path = "test_data/synthetic/test.docx"
+    docx_path = "test_data/251208_GSK_Botox OABNB PMS Final analysis_4th draft_Tracked_GSK20251210_12Dec25_GF.docx"
     
     print("=" * 60)
     print("LLM Handler Test")

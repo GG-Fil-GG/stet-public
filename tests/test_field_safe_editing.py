@@ -21,6 +21,7 @@ from src.document_model.serializer import DocumentSerializer
 from src.document_model.serializer_field_codes import _fragment_runs_balanced
 from src.agent import ToolError, get_tool
 from src.agent import tools
+from tests.docx_structure import structural_problems
 from tests.test_support import CITATION_FIELD_DOCX, DUMMY_DOCX, require_synthetic_file
 
 SINGLE_FIELD_PARA = "1A2B3C40"   # "...clear benefit [CITATION_1] in this setting."
@@ -93,7 +94,11 @@ class TestFieldSafeEditing:
         assert result["removed_citations"] == ["[CITATION_3]"]
         xml = _export_document_xml(model, tmp_path)
         _assert_valid_ooxml(xml)              # removal must not corrupt the file
-        assert xml.count("<w:fldChar") == 9   # [CITATION_3] gone, others live
+        assert structural_problems(xml) == []
+        # Tracked: [CITATION_3] stays as a deleted field (H8); [CITATION_2] is
+        # unchanged although the "." joined to it went (H16); three fields remain live.
+        assert xml.count("<w:delInstrText") == 1
+        assert xml.count("<w:instrText") == 3
 
     def test_dropping_all_citations_is_valid(self, tmp_path):
         model = _fixture()
@@ -163,7 +168,14 @@ class TestBalanceSafetyNet:
 # --------------------------------------------------------------------------- #
 
 class TestNumericRangeDashRepair:
-    @pytest.mark.parametrize("bad", ["2013 2019", "2013-2019", "2013 - 2019", "2013\u20112019"])
+    @pytest.mark.parametrize("bad", [
+        "2013 2019", "2013-2019", "2013 - 2019", "2013\u20112019",
+        "2013\n2019",      # newline — M9e manual-QA finding (para 63C730B0)
+        "2013\t2019",      # tab
+        "2013 \n 2019",    # space-newline-space
+        "20132019",        # fused, zero separator — M9e manual-QA finding (para 0921BFF8)
+        "2013\x122019",    # control char U+0012 — M9e manual-QA finding (model emits a dash as a low-byte control)
+    ])
     def test_range_variants_restored(self, bad):
         model = _fixture()
         result = tools.edit_paragraph(
@@ -187,6 +199,53 @@ class TestNumericRangeDashRepair:
     def test_correct_dash_left_alone(self):
         out, restored = tools._restore_numeric_range_dashes("2013\u20132019", "kept 2013\u20132019 intact")
         assert out == "kept 2013\u20132019 intact"
+        assert restored == []
+
+    def test_newline_separator_restored(self):
+        # The exact M9e manual-QA finding: the model emitted a newline.
+        out, restored = tools._restore_numeric_range_dashes(
+            "periods 2013\u20132017, 2018\u20132021",
+            "periods 2013\n2017, 2018\n2021",
+        )
+        assert out == "periods 2013\u20132017, 2018\u20132021"
+        assert set(restored) == {"2013\u20132017", "2018\u20132021"}
+
+    def test_fused_zero_separator_restored(self):
+        # M9e manual-QA finding (para 0921BFF8): the dash vanished with NO
+        # separator, fusing the years into one token.
+        out, restored = tools._restore_numeric_range_dashes(
+            "from 2013\u20132017 to 2022\u20132024",
+            "from 20132017 to 20222024",
+        )
+        assert out == "from 2013\u20132017 to 2022\u20132024"
+        assert set(restored) == {"2013\u20132017", "2022\u20132024"}
+
+    def test_fused_does_not_merge_into_longer_number(self):
+        # Digit-group lookarounds: a fused-looking match embedded in a longer
+        # number must be left alone.
+        out, restored = tools._restore_numeric_range_dashes("2013\u20132017", "code 201320175 x")
+        assert out == "code 201320175 x"
+        assert restored == []
+
+    def test_letters_separator_not_touched(self):
+        # "2013 to 2019" is a legitimate rephrase, not a dropped dash.
+        out, restored = tools._restore_numeric_range_dashes("2013\u20132019", "from 2013 to 2019")
+        assert out == "from 2013 to 2019"
+        assert restored == []
+
+    def test_long_gap_not_joined(self):
+        # The separator run is bounded, so numbers far apart are never merged.
+        out, restored = tools._restore_numeric_range_dashes(
+            "2013\u20132019",
+            "2013 was the start and much later 2019 was the end",
+        )
+        assert out == "2013 was the start and much later 2019 was the end"
+        assert restored == []
+
+    def test_partial_number_not_touched(self):
+        # Digit-group boundaries: 12013/20191 must not match the 2013/2019 range.
+        out, restored = tools._restore_numeric_range_dashes("2013\u20132019", "ids 12013 20191 here")
+        assert out == "ids 12013 20191 here"
         assert restored == []
 
 
@@ -221,3 +280,73 @@ class TestCommentLinkage:
         model = _fixture()
         result = tools.edit_paragraph(model, SINGLE_FIELD_PARA, "Benefit shown [CITATION_1] plainly.")
         assert "addresses_thread_id" not in result
+
+
+# --------------------------------------------------------------------------- #
+# M9h: fields in formatted runs (`<w:rPr>` must not be mistaken for `<w:r>`)
+# --------------------------------------------------------------------------- #
+
+_FORMATTED_BEGIN_RUN = (
+    '<w:r w:rsidR="00183913"><w:rPr><w:lang w:eastAsia="ja-JP"/></w:rPr>'
+    '<w:fldChar w:fldCharType="begin">'
+)
+
+_FIELD_XML = (
+    '<w:r><w:fldChar w:fldCharType="begin"/></w:r>'
+    '<w:r><w:instrText> ADDIN EN.CITE </w:instrText></w:r>'
+    '<w:r><w:fldChar w:fldCharType="separate"/></w:r>'
+    '<w:r><w:t>[1]</w:t></w:r>'
+    '<w:r><w:fldChar w:fldCharType="end"/></w:r>'
+)
+
+
+def _formatted_field_fixture(tmp_path):
+    """The citation fixture with the single field's begin run carrying `<w:rPr>`
+    (as in the M9c pilot manuscript, where `[1,4]` lost its live field)."""
+    src = require_synthetic_file(CITATION_FIELD_DOCX)
+    out = tmp_path / "formatted_field.docx"
+    with zipfile.ZipFile(src) as zin, zipfile.ZipFile(out, "w", zipfile.ZIP_DEFLATED) as zout:
+        for item in zin.infolist():
+            data = zin.read(item.filename)
+            if item.filename == "word/document.xml":
+                xml = data.decode("utf-8")
+                plain = '<w:r><w:fldChar w:fldCharType="begin">'
+                assert plain in xml
+                data = xml.replace(plain, _FORMATTED_BEGIN_RUN, 1).encode("utf-8")
+            zout.writestr(item, data)
+    return parse_docx(out)
+
+
+class TestFormattedFieldRuns:
+    def test_find_run_start_skips_run_property_tags(self):
+        from src.document_model.utils import find_run_start
+        xml = '<w:p><w:r w:rsidR="1"><w:rPr><w:rFonts/><w:lang/></w:rPr><w:t>x</w:t></w:r></w:p>'
+        assert find_run_start(xml, xml.index("<w:t>")) == xml.index('<w:r w:rsidR')
+        assert find_run_start("<w:r><w:t>a</w:t></w:r>", 10) == 0
+        assert find_run_start("<w:p><w:rPr/></w:p>", 15) == -1
+
+    def test_formatted_field_parses_to_balanced_fragment(self, tmp_path):
+        model = _formatted_field_fixture(tmp_path)
+        field_xml = model.get_paragraph(SINGLE_FIELD_PARA).field_codes["[CITATION_1]"]
+        assert field_xml.startswith('<w:r w:rsidR="00183913">')
+        assert _fragment_runs_balanced(field_xml)
+
+    def test_edit_keeps_formatted_field_live(self, tmp_path, caplog):
+        model = _formatted_field_fixture(tmp_path)
+        tools.edit_paragraph(
+            model, SINGLE_FIELD_PARA,
+            "An earlier randomized trial reported a clear benefit [CITATION_1] in this setting.",
+        )
+        xml = _export_document_xml(model, tmp_path)
+        _assert_valid_ooxml(xml)
+        assert xml.count("<w:fldChar") == 12  # all 4 fields still live
+        assert "M9e safety net" not in caplog.text
+
+    def test_restore_into_formatted_placeholder_run(self):
+        serializer = DocumentSerializer.__new__(DocumentSerializer)
+        content = '<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">see [CITATION_1] here</w:t></w:r>'
+        out = serializer._restore_field_codes_unsafe(content, {"[CITATION_1]": _FIELD_XML})
+        assert _fragment_runs_balanced(out)
+        assert _FIELD_XML in out
+        assert '<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve">see </w:t></w:r>' in out
+        assert '<w:r><w:rPr><w:i/></w:rPr><w:t xml:space="preserve"> here</w:t></w:r>' in out

@@ -5,7 +5,7 @@ Pure Python: builds ``DocumentModel`` fixtures directly and asserts on the
 boundary segmentation incl. overlap + cross-paragraph, tables, escaping).
 """
 
-from src.document_model.model import DocumentModel, Table
+from src.document_model.model import DocumentModel, Table, TableCell
 from src.document_model.paragraph import Paragraph, Run, RevisionType
 from src.document_model.comments import Comment, CommentAnchor
 from src.workspace.render import render_document
@@ -161,8 +161,8 @@ class TestComments:
 
 class TestTables:
     def test_table_renders_one_block_per_row_with_cells(self):
-        row1 = [_para("r1c1", _run("Name")), _para("r1c2", _run("Value"))]
-        row2 = [_para("r2c1", _run("Age")), _para("r2c2", _run("42"))]
+        row1 = [TableCell([_para("r1c1", _run("Name"))]), TableCell([_para("r1c2", _run("Value"))])]
+        row2 = [TableCell([_para("r2c1", _run("Age"))]), TableCell([_para("r2c2", _run("42"))])]
         table = Table(rows=[row1, row2])
         model = DocumentModel()
         model.body.add_element(table)
@@ -176,7 +176,7 @@ class TestTables:
 
     def test_paragraphs_and_tables_keep_document_order(self):
         para_a = _para("p1", _run("Intro"))
-        table = Table(rows=[[_para("r1c1", _run("cell"))]])
+        table = Table(rows=[[TableCell([_para("r1c1", _run("cell"))])]])
         para_b = _para("p2", _run("Outro"))
         model = DocumentModel()
         for el in (para_a, table, para_b):

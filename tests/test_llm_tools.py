@@ -48,24 +48,26 @@ class TestToolSchemaTranslation:
 # --------------------------------------------------------------------------- #
 
 class TestMessageTranslation:
-    def test_openai_plain_messages(self):
-        assert AgentLLMClient._message_to_openai(Message.user("hi")) == {
-            "role": "user", "content": "hi"
-        }
+    def test_openai_system_becomes_instructions_and_user_a_message(self):
+        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
+        instructions, items = client._openai_input([Message.system("Be terse."), Message.user("hi")])
+        assert instructions == "Be terse."
+        assert items == [{"role": "user", "content": "hi"}]
 
-    def test_openai_assistant_tool_calls(self):
-        msg = Message.assistant("", [ToolCall(id="c1", name="list_comments", arguments={"comment_filter": "open"})])
-        out = AgentLLMClient._message_to_openai(msg)
-        assert out["role"] == "assistant"
-        assert out["tool_calls"][0]["id"] == "c1"
-        assert out["tool_calls"][0]["type"] == "function"
-        assert out["tool_calls"][0]["function"]["name"] == "list_comments"
-        # OpenAI wants arguments as a JSON string.
-        assert json.loads(out["tool_calls"][0]["function"]["arguments"]) == {"comment_filter": "open"}
+    def test_openai_assistant_tool_calls_become_function_call_items(self):
+        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
+        msg = Message.assistant("Checking.", [ToolCall(id="c1", name="list_comments", arguments={"comment_filter": "open"})])
+        _instructions, items = client._openai_input([msg])
+        assert items[0] == {"role": "assistant", "content": "Checking."}
+        assert items[1]["type"] == "function_call"
+        assert items[1]["call_id"] == "c1" and items[1]["name"] == "list_comments"
+        # Responses wants arguments as a JSON string.
+        assert json.loads(items[1]["arguments"]) == {"comment_filter": "open"}
 
     def test_openai_tool_result_keyed_by_call_id(self):
-        out = AgentLLMClient._message_to_openai(Message.tool("c1", "list_comments", "{}"))
-        assert out == {"role": "tool", "tool_call_id": "c1", "content": "{}"}
+        client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-6.2-sol")
+        _instructions, items = client._openai_input([Message.tool("c1", "list_comments", "{}")])
+        assert items == [{"type": "function_call_output", "call_id": "c1", "output": "{}"}]
 
     def test_ollama_assistant_tool_calls_keep_dict_args(self):
         msg = Message.assistant("", [ToolCall(id="c1", name="list_comments", arguments={"comment_filter": "open"})])
@@ -79,65 +81,109 @@ class TestMessageTranslation:
 
 
 # --------------------------------------------------------------------------- #
-# OpenAI response normalization
+# OpenAI (Responses API) payload + normalization — H6
 # --------------------------------------------------------------------------- #
 
-class _FakeFunction:
-    def __init__(self, name, arguments):
-        self.name = name
-        self.arguments = arguments
+class _Item:
+    def __init__(self, **fields):
+        self.__dict__.update(fields)
+
+    def model_dump(self, exclude_none=True):
+        return {k: v for k, v in self.__dict__.items() if not (exclude_none and v is None)}
 
 
-class _FakeToolCall:
-    def __init__(self, id, name, arguments):
-        self.id = id
-        self.function = _FakeFunction(name, arguments)
+def _function_call(call_id, name, arguments):
+    return _Item(type="function_call", call_id=call_id, name=name, arguments=arguments)
 
 
-class _FakeMessage:
-    def __init__(self, content, tool_calls):
-        self.content = content
-        self.tool_calls = tool_calls
+def _text(text):
+    return _Item(type="message", content=[_Item(type="output_text", text=text)])
+
+
+def _reasoning(rid):
+    return _Item(type="reasoning", id=rid, encrypted_content="opaque", summary=[])
 
 
 class _FakeResponse:
-    def __init__(self, content, tool_calls):
-        self.choices = [type("C", (), {"message": _FakeMessage(content, tool_calls)})()]
+    def __init__(self, *items):
+        self.output = list(items)
 
 
-def _openai_client(monkeypatch, fake_response):
-    client = AgentLLMClient(provider="openai", api_key="test-key", model="gpt-4o")
-    monkeypatch.setattr(
-        client._client.chat.completions, "create", lambda **kw: fake_response
-    )
-    return client
+def _openai_client(monkeypatch, *responses, model="gpt-6.2-sol"):
+    client = AgentLLMClient(provider="openai", api_key="test-key", model=model)
+    sent = []
+
+    def create(**kwargs):
+        sent.append(kwargs)
+        return responses[min(len(sent) - 1, len(responses) - 1)]
+
+    monkeypatch.setattr(client._client.responses, "create", create)
+    return client, sent
 
 
-class TestOpenAINormalization:
+class TestOpenAIResponses:
+    def test_payload_shape_for_gpt6(self, monkeypatch):
+        client, sent = _openai_client(monkeypatch, _FakeResponse(_text("ok")))
+        client.complete([Message.system("Be terse."), Message.user("hi")], list_tools())
+        params = sent[0]
+        assert params["model"] == "gpt-6.2-sol"
+        assert params["instructions"] == "Be terse."
+        assert params["input"] == [{"role": "user", "content": "hi"}]
+        assert params["store"] is False
+        assert params["tool_choice"] == "auto"
+        assert params["include"] == ["reasoning.encrypted_content"]
+        assert "temperature" not in params and "reasoning" not in params
+        tool = next(t for t in params["tools"] if t["name"] == "edit_paragraph")
+        assert tool["type"] == "function" and tool["strict"] is False
+        assert tool["parameters"]["type"] == "object"
+
+    def test_temperature_sent_for_model_that_supports_it(self, monkeypatch):
+        client, sent = _openai_client(monkeypatch, _FakeResponse(_text("ok")), model="gpt-4o")
+        client.complete([Message.user("hi")], list_tools())
+        assert sent[0]["temperature"] == client.temperature
+        assert "include" not in sent[0]
+
     def test_parses_tool_calls_with_string_arguments(self, monkeypatch):
-        fake = _FakeResponse(
-            content=None,
-            tool_calls=[_FakeToolCall("c1", "list_comments", '{"comment_filter": "open"}')],
+        client, _ = _openai_client(
+            monkeypatch, _FakeResponse(_function_call("c1", "list_comments", '{"comment_filter": "open"}'))
         )
-        client = _openai_client(monkeypatch, fake)
         resp = client.complete([Message.user("hi")], list_tools())
         assert resp.text == ""
         assert len(resp.tool_calls) == 1
+        assert resp.tool_calls[0].id == "c1"
         assert resp.tool_calls[0].name == "list_comments"
         assert resp.tool_calls[0].arguments == {"comment_filter": "open"}
 
     def test_plain_text_response_has_no_tool_calls(self, monkeypatch):
-        fake = _FakeResponse(content="All done.", tool_calls=None)
-        client = _openai_client(monkeypatch, fake)
+        client, _ = _openai_client(monkeypatch, _FakeResponse(_text("All "), _text("done.")))
         resp = client.complete([Message.user("hi")], list_tools())
         assert resp.text == "All done."
         assert resp.tool_calls == []
 
-    def test_malformed_arguments_default_to_empty(self, monkeypatch):
-        fake = _FakeResponse(content=None, tool_calls=[_FakeToolCall("c1", "list_comments", "not json")])
-        client = _openai_client(monkeypatch, fake)
+    @pytest.mark.parametrize("arguments", ["not json", "[1, 2]"])
+    def test_malformed_arguments_default_to_empty(self, monkeypatch, arguments):
+        client, _ = _openai_client(monkeypatch, _FakeResponse(_function_call("c1", "list_comments", arguments)))
         resp = client.complete([Message.user("hi")], list_tools())
         assert resp.tool_calls[0].arguments == {}
+
+    def test_reasoning_items_replayed_within_a_run_only(self, monkeypatch):
+        first = _FakeResponse(_reasoning("rs_1"), _function_call("c1", "list_comments", "{}"))
+        client, sent = _openai_client(monkeypatch, first, _FakeResponse(_text("Done.")))
+        messages = [Message.user("hi")]
+        resp = client.complete(messages, list_tools())
+        messages += [Message.assistant(resp.text, resp.tool_calls), Message.tool("c1", "list_comments", "{}")]
+        client.complete(messages, list_tools())
+        second_input = sent[1]["input"]
+        assert [i.get("type") for i in second_input] == [None, "reasoning", "function_call", "function_call_output"]
+        assert second_input[1] == {"type": "reasoning", "id": "rs_1", "encrypted_content": "opaque", "summary": []}
+        assert "opaque" not in json.dumps([m.to_dict() for m in messages])
+        fresh, fresh_sent = _openai_client(monkeypatch, _FakeResponse(_text("ok")))
+        fresh.complete(messages, list_tools())
+        assert all(i.get("type") != "reasoning" for i in fresh_sent[0]["input"])
+
+    def test_retired_model_resolves_to_replacement(self):
+        assert AgentLLMClient(provider="openai", api_key="test-key", model="gpt-5-mini").model == "gpt-6.1-terra"
+        assert AgentLLMClient(provider="openai", api_key="test-key").model == "gpt-6.2-sol"
 
 
 # --------------------------------------------------------------------------- #

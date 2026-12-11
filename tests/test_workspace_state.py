@@ -153,6 +153,27 @@ class TestWorkingModelPersistence:
         assert reopened.document is not None
         assert reopened.document.is_dirty is False        # pristine parse, not the snapshot
 
+    def test_revert_discards_edits_and_snapshot(self, workspace_dir):
+        # M9c: revert drops unsaved edits, deletes the snapshot, and re-parses
+        # the pristine file — so a reopen never resurrects the discarded edits.
+        session = open_workspace(workspace_dir)
+        session.open_document("doc.docx")
+        self._edit(session)
+        session.persist_working_model()
+        assert session.document.is_dirty is True
+        assert session._working_path("doc.docx").is_file()
+
+        session.revert_document()
+        assert session.document.is_dirty is False            # pristine
+        assert session.document.revision_count == 0
+        assert not session._working_path("doc.docx").is_file()  # snapshot gone
+
+        # A fresh session must now see the pristine file, not the old edits.
+        ws_state._workspaces.clear()
+        reopened = open_workspace(workspace_dir)
+        assert reopened.document.is_dirty is False
+        assert reopened.document.revision_count == 0
+
     def test_clear_removes_snapshot(self, workspace_dir):
         session = open_workspace(workspace_dir)
         session.open_document("doc.docx")

@@ -1,0 +1,58 @@
+{
+  "manifest_version": "0.4",
+  "name": "stet",
+  "display_name": "Stet",
+  "version": "0.0.0",
+  "description": "Revise Word manuscripts with real tracked changes and comment replies.",
+  "long_description": "Stet opens a Word (.docx) manuscript in the folder you choose, edits it with tracked changes, replies to the reviewer comments it addresses, keeps citations and numbers intact, and saves the result as a copy. The original file is never overwritten. Unsaved work and checkpoints are kept in the folder's .stet/mcp/ subfolder.",
+  "author": {
+    "name": "Stet"
+  },
+  "keywords": ["word", "docx", "tracked changes", "manuscript", "comments"],
+  "server": {
+    "type": "binary",
+    "entry_point": "server/stet-mcp/stet-mcp",
+    "mcp_config": {
+      "command": "${__dirname}/server/stet-mcp/stet-mcp",
+      "args": ["--root", "${user_config.folder}"],
+      "env": {}
+    }
+  },
+  "user_config": {
+    "folder": {
+      "type": "directory",
+      "title": "Manuscript folder",
+      "description": "The folder with your manuscript and reference files. Stet can read and save files only inside this folder.",
+      "required": true
+    }
+  },
+  "compatibility": {
+    "platforms": []
+  },
+  "tools": [
+    {"name": "list_workspace_files", "description": "List the files in the folder."},
+    {"name": "read_file", "description": "Read a reference file (PDF, spreadsheet, Word, text)."},
+    {"name": "read_document", "description": "Summarize a .docx without opening it."},
+    {"name": "open_document", "description": "Open a .docx for reading and editing."},
+    {"name": "list_comments", "description": "List the comment threads of the open document."},
+    {"name": "find_in_document", "description": "Find paragraphs containing a text."},
+    {"name": "read_paragraph", "description": "Read one paragraph with its comments and changes."},
+    {"name": "edit_paragraph", "description": "Revise a paragraph as a tracked change."},
+    {"name": "split_paragraph", "description": "Split a paragraph in two (tracked)."},
+    {"name": "merge_paragraphs", "description": "Join a paragraph with the next one (tracked)."},
+    {"name": "insert_paragraph", "description": "Insert a new paragraph (tracked)."},
+    {"name": "delete_paragraph", "description": "Delete a whole paragraph (tracked)."},
+    {"name": "move_paragraph", "description": "Move a paragraph (tracked move)."},
+    {"name": "set_paragraph_style", "description": "Change a paragraph's style, e.g. to a heading (tracked)."},
+    {"name": "format_text", "description": "Set or remove bold, italic, underline, superscript, subscript or highlight on text (tracked)."},
+    {"name": "list_tables", "description": "List the document's tables."},
+    {"name": "read_table", "description": "Read a whole table as a grid."},
+    {"name": "edit_table", "description": "Change a table's cell text and rows from its edited grid (tracked)."},
+    {"name": "delete_table", "description": "Delete a whole table (tracked)."},
+    {"name": "add_comment_reply", "description": "Reply to a comment thread."},
+    {"name": "add_comment", "description": "Add a new comment."},
+    {"name": "remove_comment", "description": "Remove a comment or reply."},
+    {"name": "resolve_tracked_changes", "description": "Accept or reject existing tracked changes."},
+    {"name": "export_document", "description": "Save the open document as a copy."}
+  ]
+}

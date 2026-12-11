@@ -200,14 +200,81 @@ def _render_pending_revision_diff(para: Paragraph, model: DocumentModel) -> str 
     revised = para.plain_text
     if original == revised:
         return None
+    if para.has_revision_runs():
+        return _merged_track_html(para, original)
     return _diff_to_track_html(compute_diff(original, revised))
+
+
+def _merged_track_html(para: Paragraph, original: str) -> str:
+    """In-session edits and the paragraph's existing tracked changes together (H5).
+
+    Stet's diff (baseline → current text) is walked against the current runs:
+    kept text from an existing insertion stays marked as inserted, and existing
+    deleted runs are shown at their position.
+    """
+    baseline = para.get_display_text(original) if para.field_codes else original
+    spans: list[tuple[int, int, Run]] = []
+    deleted_at: list[tuple[int, Run]] = []
+    offset = 0
+    for run in para.runs:
+        if run.is_deleted():
+            deleted_at.append((offset, run))
+        elif not para.is_text_box_run(run):
+            spans.append((offset, offset + len(run.text), run))
+            offset += len(run.text)
+    current = "".join(run.text for _s, _e, run in spans)
+
+    parts: list[str] = []
+    next_deleted = 0
+
+    def flush_deleted(upto: int) -> None:
+        nonlocal next_deleted
+        while next_deleted < len(deleted_at) and deleted_at[next_deleted][0] <= upto:
+            run = deleted_at[next_deleted][1]
+            parts.append(f'<del class="diff-delete"{_revision_title(run)}>{_plain_html(run.text)}</del>')
+            next_deleted += 1
+
+    pos = 0
+    for op in compute_diff(baseline, current).operations:
+        if op.op == DiffOperation.DELETE:
+            flush_deleted(pos)
+            parts.append(f'<del class="diff-delete">{_plain_html(op.text)}</del>')
+            continue
+        end = pos + len(op.text)
+        for s, e, run in spans:
+            a, b = max(s, pos), min(e, end)
+            if a >= b:
+                continue
+            flush_deleted(a)
+            text = _plain_html(current[a:b])
+            if op.op == DiffOperation.INSERT:
+                parts.append(f'<ins class="diff-insert">{text}</ins>')
+            elif run.is_inserted():
+                parts.append(f'<ins class="diff-insert"{_revision_title(run)}>{text}</ins>')
+            else:
+                parts.append(text)
+        pos = end
+    flush_deleted(len(current))
+    return "".join(parts)
+
+
+def _plain_html(text: str) -> str:
+    return html.escape(text, quote=False).replace("\n", "<br>").replace("\t", _TAB_HTML)
+
+
+def _revision_title(run: Run) -> str:
+    """``title`` naming who made an existing tracked change (empty if unknown)."""
+    if not run.revision_author:
+        return ""
+    verb = "Deleted" if run.is_deleted() else "Inserted"
+    return f' title="{html.escape(f"{verb} by {run.revision_author}", quote=True)}"'
 
 
 def _diff_to_track_html(result) -> str:
     """Word-style track-change classes for a computed diff."""
     parts: list[str] = []
     for op in result.operations:
-        text = html.escape(op.text, quote=False).replace("\n", "<br>")
+        text = html.escape(op.text, quote=False).replace("\n", "<br>").replace("\t", _TAB_HTML)
         if op.op == DiffOperation.EQUAL:
             parts.append(text)
         elif op.op == DiffOperation.DELETE:
@@ -224,13 +291,16 @@ def _render_table(table: Table, intervals: dict[str, list[Interval]], model: Doc
         cell_html: list[str] = []
         texts: list[str] = []
         row_ids: list[str] = []
-        for cell in row:  # each cell is a Paragraph
-            cell_intervals = intervals.get(cell.para_id, [])
-            html = _render_paragraph_html(cell, cell_intervals, model)
+        for cell in row:  # a cell's paragraphs, one per line
+            pieces: list[str] = []
+            for para in cell.paragraphs:
+                para_intervals = intervals.get(para.para_id, [])
+                pieces.append(_render_paragraph_html(para, para_intervals, model))
+                row_ids.extend(_unique_ids(para_intervals))
+            html = "<br>".join(pieces)
             cells.append({"para_id": cell.para_id, "html": html})
             cell_html.append(f'<span class="ws-cell">{html}</span>')
-            texts.append(cell.plain_text)
-            row_ids.extend(_unique_ids(cell_intervals))
+            texts.append(" ".join(p.plain_text for p in cell.paragraphs if p.plain_text))
         blocks.append(
             Block(
                 kind="table_row",
@@ -257,7 +327,9 @@ def _render_runs(para: Paragraph, intervals: list[Interval]) -> str:
     offset = 0
     for run in para.runs:
         if run.is_deleted():
-            parts.append(f'<del class="diff-delete">{_format_run(run, run.text)}</del>')
+            parts.append(f'<del class="diff-delete"{_revision_title(run)}>{_format_run(run, run.text)}</del>')
+            continue
+        if para.is_text_box_run(run):
             continue
         parts.append(_render_live_run(run, offset, offset + len(run.text), intervals))
         offset += len(run.text)
@@ -287,7 +359,7 @@ def _render_live_run(run: Run, start: int, end: int, intervals: list[Interval]) 
         ids = _dedupe([cid for s, e, cid in intervals if s <= a and b <= e])
         frag = _format_run(run, seg_text)
         if run.is_inserted():
-            frag = f'<ins class="diff-insert">{frag}</ins>'
+            frag = f'<ins class="diff-insert"{_revision_title(run)}>{frag}</ins>'
         if ids:
             frag = (
                 f'<span class="ws-comment-ref" data-comment-ids="{" ".join(ids)}">'
@@ -298,10 +370,13 @@ def _render_live_run(run: Run, start: int, end: int, intervals: list[Interval]) 
 
 
 def _format_run(run: Run, text: str) -> str:
-    """Escape + apply run formatting; render embedded newlines as ``<br>``."""
+    """Escape + apply run formatting; render embedded newlines as ``<br>`` and tabs as a gap."""
     segments = text.split("\n")
     html = "<br>".join(run.formatting.to_html(seg) for seg in segments)
-    return html
+    return html.replace("\t", _TAB_HTML)
+
+
+_TAB_HTML = '<span class="ws-tab"></span>'
 
 
 # --------------------------------------------------------------------------- #

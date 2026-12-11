@@ -11,9 +11,13 @@ logger = logging.getLogger(__name__)
 
 from .comments import Comment
 from .model import DocumentModel
-from .utils import generate_hex_id
+from .utils import generate_durable_id, generate_hex_id, is_valid_durable_id
 
-from .serializer_common import _sanitize_for_xml
+from .serializer_common import _sanitize_for_xml, find_paragraph
+
+# The author Stet writes on its comments by default; only these are repaired (H18).
+STET_AUTHOR = "Stet"
+
 
 class SerializerCommentsMixin:
     """Mixin providing serializer methods."""
@@ -74,6 +78,51 @@ class SerializerCommentsMixin:
                 for pid in self._removed_para_ids
                 if pid in para_to_durable
             }
+
+    def _plan_durable_id_repairs(self, zin, model: DocumentModel) -> None:
+        """Pick an in-range replacement for each out-of-range durableId of a Stet comment in the source (H18).
+
+        Word collapses a comment whose durableId is not below 0x7FFFFFFF to a point.
+        Only comments by Stet (author "Stet") are repaired; comments by anyone else
+        are never changed.
+        The mapping (old value → new value) is stored on ``self._durable_id_repairs``
+        and applied to commentsIds.xml and commentsExtensible.xml by
+        ``_repair_durable_ids``.
+        """
+        self._durable_id_repairs = {}
+        if 'word/commentsIds.xml' not in zin.namelist():
+            return
+        ids_xml = zin.read('word/commentsIds.xml').decode('utf-8')
+        source_ids = re.findall(r'w16cid:durableId="([^"]+)"', ids_xml)
+        taken = {d.strip('{}').upper() for d in source_ids}
+        comments = [c for c in model.comments.comments.values() if c.durable_id]
+        taken |= {c.durable_id.strip('{}').upper() for c in comments}
+        stet_ids = {c.durable_id.strip('{}') for c in comments if c.author == STET_AUTHOR}
+        for durable_id in source_ids:
+            bare = durable_id.strip('{}')
+            if is_valid_durable_id(bare) or bare in self._durable_id_repairs or bare not in stet_ids:
+                continue
+            new_id = generate_durable_id(taken)
+            taken.add(new_id)
+            self._durable_id_repairs[bare] = new_id
+        if self._durable_id_repairs:
+            logger.info("Replacing %d comment durableId(s) outside Word's range", len(self._durable_id_repairs))
+
+    def _repair_durable_ids(self, xml: str, attr: str) -> str:
+        """Apply ``self._durable_id_repairs`` to ``attr`` values in a comment part (H18)."""
+        repairs = getattr(self, '_durable_id_repairs', None)
+        if not repairs:
+            return xml
+
+        def swap(match):
+            value = match.group(1)
+            bare = value.strip('{}')
+            if bare not in repairs:
+                return match.group(0)
+            new = '{' + repairs[bare] + '}' if value.startswith('{') else repairs[bare]
+            return f'{attr}="{new}"'
+
+        return re.sub(re.escape(attr) + r'="([^"]+)"', swap, xml)
 
     def _strip_comment_blocks(self, xml: str) -> str:
         """Remove <w:comment> blocks for removed comment ids from comments.xml."""
@@ -443,11 +492,17 @@ class SerializerCommentsMixin:
                     continue
                 
                 # Find the LAST existing anchor for this thread (root or existing replies)
-                # to insert the new anchor AFTER it
+                # to insert the new anchor AFTER it. Every reply covers the root's range.
+                if not self._has_full_anchor(modified_xml, root_comment_id):
+                    logger.warning(
+                        "Cannot anchor reply %s: root comment %s has no markers in document.xml",
+                        reply_comment_id, root_comment_id,
+                    )
+                    continue
                 last_anchor_id = root_comment_id
                 for existing_reply in thread.replies:
                     if existing_reply.comment_id != reply_comment_id:
-                        if self._anchor_exists(modified_xml, existing_reply.comment_id):
+                        if self._has_full_anchor(modified_xml, existing_reply.comment_id):
                             last_anchor_id = existing_reply.comment_id
                 
                 # Add anchors for this reply after the LAST existing anchor
@@ -490,9 +545,23 @@ class SerializerCommentsMixin:
         return modified_xml
     
     def _anchor_exists(self, doc_xml: str, comment_id: str) -> bool:
-        """Check if a comment anchor already exists in the document."""
-        pattern = f'w:id="{comment_id}"'
-        return pattern in doc_xml
+        """Check if any comment marker for ``comment_id`` exists in the document.
+
+        Only comment markers count: ``w:ins``/``w:del`` and bookmarks reuse the
+        ``w:id`` attribute with independent numbering.
+        """
+        return re.search(
+            r'<w:comment(?:RangeStart|RangeEnd|Reference)\s+w:id="' + re.escape(comment_id) + r'"',
+            doc_xml,
+        ) is not None
+
+    def _has_full_anchor(self, doc_xml: str, comment_id: str) -> bool:
+        """True when both the range start and the reference for ``comment_id`` exist."""
+        cid = re.escape(comment_id)
+        return (
+            re.search(r'<w:commentRangeStart\s+w:id="' + cid + r'"\s*/>', doc_xml) is not None
+            and re.search(r'<w:commentReference\s+w:id="' + cid + r'"\s*/>', doc_xml) is not None
+        )
     
     def _strip_removed_anchors(self, doc_xml: str) -> str:
         """
@@ -541,11 +610,7 @@ class SerializerCommentsMixin:
         cid = root.comment_id
         target_para_id = anchor.para_id
         
-        para_pattern = re.compile(
-            r'<w:p\s[^>]*w14:paraId="' + re.escape(target_para_id) + r'"[^>]*>.*?</w:p>',
-            re.DOTALL,
-        )
-        match = para_pattern.search(doc_xml)
+        match = find_paragraph(doc_xml, target_para_id)
         if not match:
             logger.warning(
                 "Cannot inject anchor for comment %s: paragraph %s not found",
@@ -584,7 +649,10 @@ class SerializerCommentsMixin:
         """
         safe_author = html.escape(comment.author)
         safe_initials = html.escape(comment.author_initials)
-        safe_text = html.escape(_sanitize_for_xml(comment.text))
+        runs = ''.join(
+            self._comment_text_run(s['text'], s.get('bold'), s.get('italic'), s.get('highlight'))
+            for s in (comment.text_segments or [{'text': comment.text}])
+        )
         rsid = generate_hex_id(set())
         
         date_str = ''
@@ -600,10 +668,23 @@ class SerializerCommentsMixin:
             f'w:rsidR="{rsid}" w:rsidRDefault="{rsid}">'
             f'<w:pPr><w:pStyle w:val="CommentText"/></w:pPr>'
             f'<w:r><w:rPr><w:rStyle w:val="CommentReference"/></w:rPr><w:annotationRef/></w:r>'
-            f'<w:r><w:t>{safe_text}</w:t></w:r>'
+            f'{runs}'
             f'</w:p>'
             f'</w:comment>'
         )
+
+    @staticmethod
+    def _comment_text_run(text: str, bold=False, italic=False, highlight=None) -> str:
+        """One comment run; formatting from comment markup (Stage 3 M1)."""
+        safe_text = html.escape(_sanitize_for_xml(text))
+        props = (
+            ('<w:b/>' if bold else '')
+            + ('<w:i/>' if italic else '')
+            + (f'<w:highlight w:val="{highlight}"/>' if highlight else '')
+        )
+        rpr = f'<w:rPr>{props}</w:rPr>' if props else ''
+        space = ' xml:space="preserve"' if text != text.strip() else ''
+        return f'<w:r>{rpr}<w:t{space}>{safe_text}</w:t></w:r>'
     
     def _build_comment_ex_element(self, comment: Comment) -> str:
         """Build a <w15:commentEx> element for commentsExtended.xml."""

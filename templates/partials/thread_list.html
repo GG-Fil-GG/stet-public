@@ -20,7 +20,7 @@
         
         // Close document and keep session data
         function closeDocumentKeepData() {
-            window.location.href = '/';
+            window.location.href = '/legacy';
         }
         
         // Close document and delete session data
@@ -34,7 +34,7 @@
                 const data = await response.json();
                 
                 if (data.success) {
-                    window.location.href = '/';
+                    window.location.href = '/legacy';
                 } else {
                     alert('Failed to delete session data: ' + data.message);
                 }
